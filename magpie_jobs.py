@@ -69,6 +69,10 @@ class JobStore:
                 updated_at REAL NOT NULL
             )""")
         self._db.execute("CREATE INDEX IF NOT EXISTS jobs_key ON jobs (key, created_at)")
+        # The folder a stash was asked to save into; NULL means the default.
+        columns = {row["name"] for row in self._db.execute("PRAGMA table_info(jobs)")}
+        if "folder" not in columns:
+            self._db.execute("ALTER TABLE jobs ADD COLUMN folder TEXT")
         self._db.commit()
         self._cond = Condition(RLock())
         # id -> every message since the job was (re)queued. Followers hold a
@@ -89,21 +93,23 @@ class JobStore:
             "name": row["name"],
             "format": row["format"],
             "playlist": bool(row["playlist"]),
+            "folder": row["folder"],
             "state": row["state"],
             "message": json.loads(row["message"]),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
 
-    def create(self, url, name, format, playlist):
+    def create(self, url, name, format, playlist, folder=None):
         job_id = secrets.token_hex(8)
         now = time.time()
         first = {"type": "progress", "phase": "queued"}
         with self._cond:
             self._db.execute(
-                "INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO jobs (id, key, url, name, format, playlist, state, message,"
+                " created_at, updated_at, folder) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (job_id, job_key(url, playlist), url, name, format, int(bool(playlist)),
-                 QUEUED, json.dumps(first), now, now))
+                 QUEUED, json.dumps(first), now, now, folder))
             self._db.commit()
             self._live[job_id] = [first]
         return job_id
@@ -182,6 +188,18 @@ class JobStore:
                     found[label] = None
         return found
 
+    def saved_paths(self):
+        """The path every finished stash reported saving, oldest first."""
+        with self._cond:
+            rows = self._db.execute(
+                "SELECT message FROM jobs WHERE state = ? ORDER BY created_at", (DONE,)).fetchall()
+        paths = []
+        for row in rows:
+            path = json.loads(row["message"]).get("path")
+            if isinstance(path, str) and path:
+                paths.append(path)
+        return paths
+
     def requeue_unfinished(self):
         """Put jobs left queued or running by a previous run back in the queue.
         Returns their ids, oldest first."""
@@ -235,10 +253,11 @@ class JobRunner:
                 self._run(job, send_progress)
             except Exception as exc:
                 self._log(f"job {job_id}: crashed: {exc}\n{traceback.format_exc()}")
-                send_progress({"type": "done", "ok": False,
-                               "error": f"Magpie hit an internal error: {exc}"})
+                send_progress({"type": "done", "ok": False, "action": "retry",
+                               "error": "Something went wrong inside Magpie. Try again."})
             if not sent_done[0]:
-                send_progress({"type": "done", "ok": False,
-                               "error": "The download ended without reporting a result."})
+                self._log(f"job {job_id}: ended without a result")
+                send_progress({"type": "done", "ok": False, "action": "retry",
+                               "error": "Something went wrong inside Magpie. Try again."})
             final = self._store.get(job_id)
             self._log(f"job {job_id}: {final['state'] if final else 'gone'}")

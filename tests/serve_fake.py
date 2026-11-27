@@ -77,8 +77,9 @@ if upload_log:
         return {md5: row for md5, row in uploads().items() if now - row[2] >= processing}
 
     def fake_library(token):
+        # Track ids start at 1, as iBroadcast's do; 0 means "no track".
         tracks = {"map": {"title": 0, "size": 1, "trashed": 2}}
-        for n, (title, size, _) in enumerate(listed().values()):
+        for n, (title, size, _) in enumerate(listed().values(), 1):
             tracks[str(n)] = [title, size, False]
         return {"tracks": tracks}
 

@@ -1,12 +1,22 @@
-LABEL       := com.magpie.stash-server
 SERVER      := $(CURDIR)/magpie_server.py
-PLIST_NAME  := $(LABEL).plist
-PLIST_DIR   := $(HOME)/Library/LaunchAgents
-PLIST_DEST  := $(PLIST_DIR)/$(PLIST_NAME)
-LOG         := /tmp/magpie-server.log
 MAGPIE_LOG  := $(HOME)/Library/Logs/Magpie/magpie.log
+DATA_DIR    := $(HOME)/Library/Application Support/Magpie
+# Magpie's own Python, with the packages in requirements.txt. The server runs
+# on it; `make deps` creates it from the newest Python 3.11+ on this Mac.
+VENV        := $(DATA_DIR)/venv
+VENV_PY     := $(VENV)/bin/python
+BASE_PY     := $(firstword $(foreach p,python3.13 python3.12 python3.11,$(shell command -v $(p) 2>/dev/null)))
+# The desktop app. It keeps the server running on 127.0.0.1:7865 and starts
+# at login. server-command.json makes it run the server from this checkout,
+# so a Python edit takes effect on `make restart`.
+APP_BUILT   := $(CURDIR)/desktop/src-tauri/target/release/bundle/macos/Magpie.app
+APP         := /Applications/Magpie.app
+SERVER_CMD  := $(DATA_DIR)/server-command.json
+# A separate LaunchAgent for the server would start a second copy on the same
+# port as the app's, so install removes this one if it is present.
+OLD_AGENT   := $(HOME)/Library/LaunchAgents/com.magpie.stash-server.plist
 
-.PHONY: install uninstall reinstall start stop restart status check logs help \
+.PHONY: install uninstall reinstall start stop restart status check deps app logs help \
         ibroadcast-login ibroadcast-status test
 
 help: ## Show available targets
@@ -16,68 +26,68 @@ check: ## Install any missing bundled tool (yt-dlp, ffmpeg, ffprobe, deno) and c
 	@command -v python3 >/dev/null || { echo "  MISSING: python3"; exit 1; }
 	@python3 "$(CURDIR)/magpie_tools.py" install
 
-install: check ## Install and start the LaunchAgent
-	@chmod +x "$(SERVER)"
-	@mkdir -p "$(PLIST_DIR)"
-	@echo '<?xml version="1.0" encoding="UTF-8"?>'                                          >  "$(PLIST_DEST)"
-	@echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"'                             >> "$(PLIST_DEST)"
-	@echo '  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'                             >> "$(PLIST_DEST)"
-	@echo '<plist version="1.0">'                                                            >> "$(PLIST_DEST)"
-	@echo '<dict>'                                                                           >> "$(PLIST_DEST)"
-	@echo '  <key>Label</key>'                                                               >> "$(PLIST_DEST)"
-	@echo '  <string>$(LABEL)</string>'                                                      >> "$(PLIST_DEST)"
-	@echo '  <key>ProgramArguments</key>'                                                    >> "$(PLIST_DEST)"
-	@echo '  <array>'                                                                        >> "$(PLIST_DEST)"
-	@echo '    <string>/usr/bin/env</string>'                                                >> "$(PLIST_DEST)"
-	@echo '    <string>python3</string>'                                                     >> "$(PLIST_DEST)"
-	@echo '    <string>$(SERVER)</string>'                                                   >> "$(PLIST_DEST)"
-	@echo '  </array>'                                                                       >> "$(PLIST_DEST)"
-	@echo '  <key>RunAtLoad</key>'                                                           >> "$(PLIST_DEST)"
-	@echo '  <true/>'                                                                        >> "$(PLIST_DEST)"
-	@echo '  <key>KeepAlive</key>'                                                           >> "$(PLIST_DEST)"
-	@echo '  <true/>'                                                                        >> "$(PLIST_DEST)"
-	@echo '  <key>StandardOutPath</key>'                                                     >> "$(PLIST_DEST)"
-	@echo '  <string>$(LOG)</string>'                                                        >> "$(PLIST_DEST)"
-	@echo '  <key>StandardErrorPath</key>'                                                   >> "$(PLIST_DEST)"
-	@echo '  <string>$(LOG)</string>'                                                        >> "$(PLIST_DEST)"
-	@echo '</dict>'                                                                          >> "$(PLIST_DEST)"
-	@echo '</plist>'                                                                         >> "$(PLIST_DEST)"
-	@launchctl bootout gui/$$(id -u) "$(PLIST_DEST)" 2>/dev/null || true
-	@launchctl bootstrap gui/$$(id -u) "$(PLIST_DEST)"
-	@echo "Installed and started: $(PLIST_DEST)"
-	@echo "Server script: $(SERVER)"
-	@echo "Logs: $(MAGPIE_LOG)"
+deps: ## Create Magpie's Python venv and install requirements.txt into it
+	@test -x "$(VENV_PY)" || { test -n "$(BASE_PY)" || { echo "  MISSING: Python 3.11 or later"; exit 1; }; "$(BASE_PY)" -m venv "$(VENV)"; }
+	@"$(VENV_PY)" -m pip install --quiet --disable-pip-version-check -r "$(CURDIR)/requirements.txt"
+	@"$(VENV_PY)" -c "import beets, watchdog, send2trash; print('song index packages: ready (' + __import__('sys').version.split()[0] + ')')"
 
-uninstall: ## Stop server and remove LaunchAgent
-	@launchctl bootout gui/$$(id -u) "$(PLIST_DEST)" 2>/dev/null || true
-	@rm -f "$(PLIST_DEST)"
-	@echo "Uninstalled: $(PLIST_DEST)"
+app: deps ## Build Magpie.app with the server bundled inside it
+	@"$(VENV_PY)" -m pip install --quiet --disable-pip-version-check pyinstaller
+	@cd "$(CURDIR)" && "$(VENV)/bin/pyinstaller" --noconfirm --log-level WARN --onedir --name magpie-server \
+		--distpath build/server --workpath build/pyinstaller --specpath build \
+		--add-data "$(CURDIR)/magpie.user.js:." --collect-all beets --collect-all mediafile --collect-all confuse \
+		--hidden-import watchdog.observers.fsevents --hidden-import send2trash.mac magpie_server.py
+	@cd "$(CURDIR)/desktop" && npm install --no-audit --no-fund --silent && npx tauri build --bundles app
+	@echo "Built: $(APP_BUILT)"
+
+install: check app ## Install Magpie.app, make it run this checkout's server, and start it
+	@launchctl bootout gui/$$(id -u) "$(OLD_AGENT)" 2>/dev/null || true
+	@rm -f "$(OLD_AGENT)"
+	@osascript -e 'quit app "Magpie"' 2>/dev/null || true
+	@rm -rf "$(APP)" && cp -R "$(APP_BUILT)" "$(APP)"
+	@printf '["%s", "%s"]\n' "$(VENV_PY)" "$(SERVER)" > "$(SERVER_CMD)"
+	@open "$(APP)"
+	@$(MAKE) --no-print-directory wait-for-server
+	@echo "Installed: $(APP) (server: $(SERVER))"
+
+uninstall: ## Quit Magpie and stop it starting at login (the app and your files stay)
+	@osascript -e 'quit app "Magpie"' 2>/dev/null || true
+	@rm -f "$(HOME)/Library/LaunchAgents/Magpie.plist" "$(OLD_AGENT)"
+	@echo "Magpie no longer starts at login. Delete $(APP) to remove it."
 
 reinstall: uninstall install ## Uninstall then install fresh
 
-start: ## Start the server
-	@launchctl kickstart gui/$$(id -u)/$(LABEL)
-	@echo "Started."
+start: ## Start Magpie, which starts the server
+	@open "$(APP)"
+	@$(MAKE) --no-print-directory wait-for-server
 
-stop: ## Stop the server
-	@launchctl kill SIGTERM gui/$$(id -u)/$(LABEL) 2>/dev/null || true
+stop: ## Quit Magpie, which stops the server
+	@osascript -e 'quit app "Magpie"' 2>/dev/null || true
 	@echo "Stopped."
 
-restart: stop start ## Restart the server
+restart: ## Restart the server; Magpie starts it again within seconds
+	@pkill -TERM -f "$(SERVER)" 2>/dev/null || pkill -TERM -f "Magpie.app/Contents/Resources/server" 2>/dev/null || true
+	@sleep 1
+	@pgrep -qx magpie || open "$(APP)"
+	@$(MAKE) --no-print-directory wait-for-server
 
-status: ## Check if server is running
+wait-for-server:
+	@for i in $$(seq 1 30); do curl -sf http://127.0.0.1:7865/health >/dev/null 2>&1 && { echo "Server is running (port 7865)."; exit 0; }; sleep 0.5; done; \
+		echo "Server is NOT responding. See $(MAGPIE_LOG)"; exit 1
+
+status: ## Check if the server is running
 	@if curl -sf http://127.0.0.1:7865/health >/dev/null 2>&1; then \
 		echo "Server is running (port 7865)."; \
 	else \
 		echo "Server is NOT responding."; \
-		launchctl print gui/$$(id -u)/$(LABEL) 2>/dev/null | grep -E 'state|pid' || echo "LaunchAgent not loaded."; \
+		pgrep -qx magpie && echo "Magpie is running; it starts the server again within seconds." || echo "Magpie is not running: make start"; \
 	fi
 
 logs: ## Tail the server log
 	@tail -f "$(MAGPIE_LOG)"
 
 test: ## Run the server tests (no network; never touches the live server)
-	@python3 -m unittest discover -s "$(CURDIR)/tests" -v
+	@"$(VENV_PY)" -m unittest discover -s "$(CURDIR)/tests" -v
 
 ibroadcast-login: ## Authorize iBroadcast backup (one time, opens a code prompt)
 	@python3 -u "$(CURDIR)/magpie_ibroadcast.py" login

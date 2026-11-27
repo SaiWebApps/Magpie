@@ -32,11 +32,14 @@ OAUTH_DEVICE_URL = "https://oauth.ibroadcast.com/device/code"
 OAUTH_TOKEN_URL = "https://oauth.ibroadcast.com/token"
 UPLOAD_URL = "https://upload.ibroadcast.com"
 LIBRARY_URL = "https://library.ibroadcast.com"
+API_URL = "https://api.ibroadcast.com/"
 
 # The client id published in iBroadcast's own uploader script. There is no
 # developer registration step; every community uploader uses this value.
 CLIENT_ID = "de4ce836a9fb11f0bc7fb49691aa2236"
-SCOPES = "user.account:read user.upload"
+# Upload for backups; read and write the library so the app can rename and
+# delete tracks in place.
+SCOPES = "user.account:read user.upload user.library:read user.library:write"
 
 USER_AGENT = "Magpie stash uploader"
 UPLOAD_METHOD = "magpie"
@@ -69,7 +72,30 @@ CONFIRM_INTERVAL = 2
 
 
 class IBroadcastError(Exception):
-    """Any failure talking to iBroadcast. Never fatal to a stash."""
+    """Any failure talking to iBroadcast. Never fatal to a stash.
+
+    The message is written for the person using Magpie; action says which
+    button fixes it: "connect_ibroadcast" (connect or reconnect) or "retry".
+    Technical detail goes to the log, never into the message."""
+
+    def __init__(self, message, action="retry", detail=""):
+        super().__init__(message)
+        self.action = action
+        self.detail = detail
+
+
+# What a person sees for each kind of failure.
+NOT_CONNECTED = "Magpie isn't connected to iBroadcast."
+EXPIRED = "Magpie's connection to iBroadcast has expired."
+OFFLINE = "Magpie can't reach iBroadcast. Check your internet connection."
+BUSY = "iBroadcast is busy right now. Try again in a minute."
+TOO_LARGE = "iBroadcast won't take a file this large."
+REFUSED = "iBroadcast refused that change. Try again in a minute."
+NO_PERMISSION = "Magpie needs your permission to change songs in iBroadcast."
+
+
+def not_connected():
+    return IBroadcastError(NOT_CONNECTED, "connect_ibroadcast")
 
 
 # ---------------------------------------------------------------------------
@@ -80,13 +106,16 @@ def _request(url, data=None, headers=None, method=None, timeout=NETWORK_TIMEOUT)
     """Perform one HTTP request. Returns (status_code, body_bytes).
 
     An HTTP error status is returned rather than raised, because iBroadcast
-    puts the useful error text in the body of a 4xx."""
+    puts the useful error text in the body of a 4xx. No connection at all
+    raises IBroadcastError(OFFLINE)."""
     req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
+    except (urllib.error.URLError, OSError) as exc:
+        raise IBroadcastError(OFFLINE, "retry", f"{url}: {exc}") from None
 
 
 def _plain_text(detail, limit=200):
@@ -116,21 +145,19 @@ def _plain_text(detail, limit=200):
 
 
 def _describe_failure(url, status, detail=None):
-    """Turn an HTTP failure into one line the user can act on.
+    """Turn an HTTP failure into an IBroadcastError a person can act on.
 
-    This text ends up in the Stash button's tooltip, so it has to say what to
-    do next rather than echo a server error page."""
-    if status in (401, 403):
-        return (f"iBroadcast rejected the credentials (HTTP {status}). "
-                "Re-authorize with:  make ibroadcast-login")
+    The status code and iBroadcast's reply go into .detail for the log."""
+    logged = f"HTTP {status} from {url}: {_plain_text(detail)}"
+    if status == 401:
+        return IBroadcastError(EXPIRED, "connect_ibroadcast", logged)
+    if status == 403:
+        return IBroadcastError(NO_PERMISSION, "connect_ibroadcast", logged)
     if status == 413:
-        return "iBroadcast rejected the file as too large (HTTP 413)."
-    if status == 429:
-        return "iBroadcast is rate-limiting uploads (HTTP 429). Try again shortly."
-    if 500 <= status < 600:
-        return f"iBroadcast server error (HTTP {status}). Try again later."
-    text = _plain_text(detail)
-    return f"HTTP {status} from {url}" + (f": {text}" if text else "")
+        return IBroadcastError(TOO_LARGE, "none", logged)
+    if status == 429 or 500 <= status < 600:
+        return IBroadcastError(BUSY, "retry", logged)
+    return IBroadcastError(REFUSED, "retry", logged)
 
 
 def _json_request(url, data=None, headers=None, method=None, timeout=NETWORK_TIMEOUT):
@@ -139,7 +166,7 @@ def _json_request(url, data=None, headers=None, method=None, timeout=NETWORK_TIM
     try:
         return status, json.loads(body.decode("utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError):
-        raise IBroadcastError(_describe_failure(url, status, body))
+        raise _describe_failure(url, status, body)
 
 
 def _form(fields):
@@ -236,6 +263,14 @@ def save_token(token):
         f.write("\n")
 
 
+def forget_token():
+    """Disconnect: delete the stored sign-in. Nothing in iBroadcast changes."""
+    try:
+        TOKEN_PATH.unlink()
+    except FileNotFoundError:
+        pass
+
+
 def _stamp_expiry(token):
     token["expires_at"] = time.time() + float(token.get("expires_in", 0))
     return token
@@ -257,8 +292,8 @@ def request_device_code():
     })
     status, obj = _json_request(url, headers={"User-Agent": USER_AGENT})
     if status >= 400:
-        raise IBroadcastError(
-            f"could not get a device code: {obj.get('error_description') or obj}")
+        raise IBroadcastError("iBroadcast didn't open its approval page. Try again in a minute.", "retry",
+                              f"device code: {obj.get('error_description') or obj}")
     return obj
 
 
@@ -284,15 +319,15 @@ def exchange_device_code(device_code):
         # has expired"); expired_token is the standard device-flow name.
         if obj.get("error") in ("expired_token", "invalid_grant"):
             return "expired"
-        raise IBroadcastError(
-            f"authorization failed: {obj.get('error_description') or obj}")
+        raise IBroadcastError("iBroadcast didn't approve Magpie.",
+                              "connect_ibroadcast", f"authorization: {obj.get('error_description') or obj}")
     return _stamp_expiry(obj)
 
 
 def refresh_token(token):
     """Trade a refresh token for a fresh access token."""
     if not token.get("refresh_token"):
-        raise IBroadcastError("stored token has no refresh_token; log in again")
+        raise IBroadcastError(EXPIRED, "connect_ibroadcast", "stored token has no refresh_token")
     body = _form({
         "client_id": CLIENT_ID,
         "grant_type": "refresh_token",
@@ -303,8 +338,8 @@ def refresh_token(token):
         headers={"User-Agent": USER_AGENT,
                  "Content-Type": "application/x-www-form-urlencoded"})
     if status >= 400:
-        raise IBroadcastError(
-            f"token refresh failed: {obj.get('error_description') or obj}")
+        raise IBroadcastError(EXPIRED, "connect_ibroadcast",
+                              f"token refresh: {obj.get('error_description') or obj}")
     # Some providers omit refresh_token on refresh; keep the one we have.
     obj.setdefault("refresh_token", token["refresh_token"])
     return _stamp_expiry(obj)
@@ -335,7 +370,7 @@ def library_md5s(token):
         UPLOAD_URL, data=b"", headers={"Authorization": _auth_header(token),
                                        "User-Agent": USER_AGENT})
     if status >= 400:
-        raise IBroadcastError(_describe_failure(UPLOAD_URL, status, obj))
+        raise _describe_failure(UPLOAD_URL, status, obj)
     return set(obj.get("md5") or [])
 
 
@@ -357,13 +392,88 @@ def fetch_library(token):
                  "User-Agent": USER_AGENT,
                  "Content-Type": "application/json"})
     if status >= 400:
-        raise IBroadcastError(_describe_failure(LIBRARY_URL, status, obj))
+        raise _describe_failure(LIBRARY_URL, status, obj)
     if obj.get("authenticated") is False:
-        raise IBroadcastError(_describe_failure(LIBRARY_URL, 401))
+        raise _describe_failure(LIBRARY_URL, 401)
     if not obj.get("result") or "library" not in obj:
-        raise IBroadcastError(
-            f"library request failed: {_plain_text(obj.get('message') or obj)}")
+        raise IBroadcastError("Magpie couldn't read your iBroadcast library. Try again in a minute.", "retry",
+                              f"library: {_plain_text(obj.get('message') or obj)}")
     return obj["library"]
+
+
+# ---------------------------------------------------------------------------
+# Editing the library: rename, move between albums, delete
+# ---------------------------------------------------------------------------
+#
+# update_track, trash and empty_trash are the requests iBroadcast's own web
+# editor sends (iBroadcastLibraryEditor.js and iBroadcastUI.js). update_track
+# is not in the public API reference, so every edit is confirmed afterwards
+# from a fresh library download rather than from the reply alone.
+
+def api(mode, token, **fields):
+    """One request to the JSON API at api.ibroadcast.com/<mode>.
+
+    Returns the reply. Raises IBroadcastError when the request fails, the
+    session is refused, or iBroadcast answers result: false."""
+    body = json.dumps({
+        "client": UPLOAD_METHOD,
+        "version": "1",
+        "device_name": USER_AGENT,
+        "user_agent": USER_AGENT,
+        "mode": mode,
+        **fields,
+    }).encode("utf-8")
+    status, obj = _json_request(
+        API_URL + mode, data=body,
+        headers={"Authorization": _auth_header(token),
+                 "User-Agent": USER_AGENT,
+                 "Content-Type": "application/json"})
+    if status >= 400:
+        raise _describe_failure(API_URL + mode, status, obj)
+    if obj.get("authenticated") is False:
+        raise _describe_failure(API_URL + mode, 401)
+    if obj.get("result") is False:
+        raise IBroadcastError(REFUSED, "retry", f"{mode}: {_plain_text(obj.get('message') or obj)}")
+    return obj
+
+
+def update_tracks(rows, token):
+    """Change tracks in place. Each row is {"file_id": track id, ...fields}:
+    title, track_no, year (a string), genre, and album_id with album to move
+    the track into an existing album. Plays, ratings and playlists stay."""
+    for start in range(0, len(rows), 500):   # the web editor's batch size
+        api("update_track", token, tracks=rows[start:start + 500])
+
+
+def delete_tracks(track_ids, token):
+    """Delete tracks for good: trash them, then empty the trash of exactly
+    those ids. Without the ids, empty_trash removes nothing."""
+    ids = [int(t) for t in track_ids]
+    if ids:
+        api("trash", token, tracks=ids)
+        api("empty_trash", token, tracks=ids)
+
+
+def library_lastmodified(token):
+    """iBroadcast's timestamp of the latest library change, from a status
+    request. It changes with every edit, so an unchanged value means the
+    library has not changed since it was last downloaded."""
+    obj = api("status", token)
+    status = obj.get("status") if isinstance(obj.get("status"), dict) else {}
+    return str(status.get("lastmodified") or "")
+
+
+def decode_table(table):
+    """{id: {field: value}} for one library table ({"map": {...}, id: [...]})."""
+    table = table if isinstance(table, dict) else {}
+    fields = {name: index for name, index in table.get("map", {}).items() if isinstance(index, int)}
+    out = {}
+    for key, values in table.items():
+        if key == "map" or not str(key).isdigit() or not isinstance(values, list):
+            continue
+        out[int(key)] = {name: (values[index] if index < len(values) else None)
+                         for name, index in fields.items()}
+    return out
 
 
 def load_sent():
@@ -456,6 +566,39 @@ def in_library(files, token):
     return found
 
 
+def listed_track_ids(paths, token):
+    """{path: track id} for the paths whose title and exact size a library
+    track has. The checksum index has no ids, so this is how a confirmed
+    upload learns which track it became."""
+    tracks = fetch_library(token).get("tracks", {})
+    fields = {name: index for name, index in tracks.get("map", {}).items()
+              if isinstance(index, int)}
+    ids = {}
+    for key, values in sorted(tracks.items(), key=lambda kv: str(kv[0])):
+        if key == "map" or not str(key).isdigit():
+            continue
+        row = {name: values[index] for name, index in fields.items() if index < len(values)}
+        if not row.get("trashed"):
+            ids.setdefault(((row.get("title") or "").strip(), row.get("size")), int(key))
+    out = {}
+    for p in paths:
+        tid = ids.get((Path(p).stem, Path(p).stat().st_size))
+        if tid:
+            out[str(p)] = tid
+    return out
+
+
+def _fill_track_ids(paths, token, track_ids, log):
+    """Record listed track ids in track_ids, if the caller asked for them.
+    A failure here only costs the pairing, never the backup's result."""
+    if track_ids is None or not paths:
+        return
+    try:
+        track_ids.update(listed_track_ids(paths, token))
+    except (IBroadcastError, OSError) as exc:
+        log(f"ibroadcast: could not look up track ids: {exc}")
+
+
 def file_md5(path):
     digest = hashlib.md5()
     with open(path, "rb") as f:
@@ -479,10 +622,10 @@ def upload_file(path, token):
     status, obj = _json_request(UPLOAD_URL, data=body, headers=headers,
                                 timeout=UPLOAD_TIMEOUT)
     if status >= 400:
-        raise IBroadcastError(f"{path.name}: {_describe_failure(UPLOAD_URL, status, obj)}")
+        raise _describe_failure(UPLOAD_URL, status, obj)
     if obj.get("result") is False:
-        reason = _plain_text(obj.get("message") or obj)
-        raise IBroadcastError(f"{path.name}: iBroadcast refused the upload — {reason}")
+        raise IBroadcastError(f"iBroadcast didn't accept “{path.stem}”.", "retry",
+                              f"upload {path.name}: {_plain_text(obj.get('message') or obj)}")
     return obj
 
 
@@ -513,13 +656,17 @@ def wait_until_listed(files, token, log=lambda m: None,
 # The entry point the server calls
 # ---------------------------------------------------------------------------
 
-def backup(paths, log=lambda m: None, progress=lambda phase, done, total: None):
+def backup(paths, log=lambda m: None, progress=lambda phase, done, total: None, track_ids=None):
     """Back up finished audio files to iBroadcast and confirm they arrived.
 
     progress(phase, done, total) reports "backing_up" before each upload and
-    "confirming" while waiting for the library to list them.
+    "confirming" while waiting for the library to list them. When track_ids
+    is a dict, it receives {path: track id} for every file the library lists
+    by title and size, so the caller can pair each file with its track.
 
-    Returns (status, detail) where status is one of:
+    Returns (status, detail, action). detail is written for the person
+    using Magpie; action names the button that helps ("connect_ibroadcast",
+    "retry", or "" for none). status is one of:
       'confirmed'    — uploaded, and iBroadcast now lists every file
       'skipped'      — iBroadcast already lists every file, or none was audio
       'unconfirmed'  — accepted, but not listed after CONFIRM_TIMEOUT
@@ -536,20 +683,20 @@ def backup(paths, log=lambda m: None, progress=lambda phase, done, total: None):
     audio = [Path(p) for p in paths
              if Path(p).suffix.lower() in AUDIO_SUFFIXES and Path(p).is_file()]
     if not audio:
-        return "skipped", "nothing to back up (not audio)"
+        return "skipped", "", ""
 
     try:
         token = usable_token(log)
         if token is None:
-            return "no_login", ("Not backed up: there is no iBroadcast login. "
-                                "Authorize with:  make ibroadcast-login")
+            return "no_login", "Not backed up: Magpie isn't connected to iBroadcast.", "connect_ibroadcast"
 
         digests = {p: file_md5(p) for p in audio}
         listed = in_library(digests, token)
         pending = [p for p in audio if p not in listed]
         if not pending:
             log(f"ibroadcast: already in library: {', '.join(p.name for p in audio)}")
-            return "skipped", f"already in library ({len(audio)})"
+            _fill_track_ids(audio, token, track_ids, log)
+            return "skipped", "", ""
 
         sent = load_sent()
         for index, path in enumerate(pending, 1):
@@ -566,20 +713,19 @@ def backup(paths, log=lambda m: None, progress=lambda phase, done, total: None):
         record_uploaded_names([p.stem for p in pending])
 
         missing = wait_until_listed({p: digests[p] for p in pending}, token, log, progress)
+        _fill_track_ids([p for p in audio if p not in missing], usable_token(log) or token, track_ids, log)
         if missing:
             names = ", ".join(p.name for p in missing)
-            return "unconfirmed", (
-                f"iBroadcast accepted {names} but has not listed it after "
-                f"{CONFIRM_TIMEOUT // 60} minutes. It may still be processing, or it "
-                "dropped the file; iBroadcast's Track Dashboard says which.")
-        already = len(audio) - len(pending)
-        return "confirmed", f"{len(pending)} confirmed in library, {already} already there"
+            log(f"ibroadcast: accepted but not listed after {CONFIRM_TIMEOUT // 60} minutes: {names}")
+            return "unconfirmed", ("iBroadcast hasn't shown this song yet. It can take a while; "
+                                   "Magpie keeps checking and shows it in iBroadcast when it appears."), ""
+        return "confirmed", "", ""
     except IBroadcastError as exc:
-        log(f"ibroadcast: {exc}")
-        return "failed", str(exc)
+        log(f"ibroadcast: {exc} ({exc.detail})")
+        return "failed", f"Not backed up: {exc}", exc.action
     except Exception as exc:  # network stack, disk, anything
         log(f"ibroadcast: unexpected failure: {exc}")
-        return "failed", str(exc)
+        return "failed", "Not backed up: something went wrong while uploading to iBroadcast.", "retry"
 
 
 # ---------------------------------------------------------------------------
@@ -592,6 +738,112 @@ def _with_scheme(url):
     if not url:
         return url
     return url if "://" in url else "https://" + url
+
+
+class Connection:
+    """Connecting Magpie to iBroadcast from the app or the Stash button.
+
+    start() opens iBroadcast's approval page flow in the background: it gets a
+    code, waits for the user to approve it in the browser, and gets a fresh
+    code whenever one expires, for up to total_seconds. view() says where it
+    stands, in words a person can act on."""
+
+    NEEDED = set(SCOPES.split())
+
+    def __init__(self, log=lambda m: None, total_seconds=900):
+        import threading
+        self.log, self.total_seconds = log, total_seconds
+        self.lock = threading.Lock()
+        self.state, self.url, self.code, self.message = "idle", "", "", ""
+        self.thread = None
+        # Called once a connection succeeds, so work that was waiting for it
+        # (backups, renames, deletes) goes ahead without the person asking.
+        self.on_connected = lambda: None
+
+    def reset(self):
+        """Forget the last attempt's message, e.g. after disconnecting."""
+        with self.lock:
+            if self.state != "waiting":
+                self.state, self.message, self.url, self.code = "idle", "", "", ""
+
+    def _token_state(self):
+        token = load_token()
+        if token is None:
+            return "not_connected"
+        granted = token.get("scope") or ""
+        granted = set(granted.split() if isinstance(granted, str) else granted)
+        return "connected" if self.NEEDED <= granted else "needs_permission"
+
+    def view(self):
+        with self.lock:
+            account = self._token_state()
+            busy = self.state == "waiting"
+            return {
+                "account": account,               # connected / needs_permission / not_connected
+                "connecting": busy,
+                "url": self.url if busy else "",
+                "code": self.code if busy else "",
+                "message": self.message,
+            }
+
+    def start(self):
+        import threading
+        with self.lock:
+            if self.state == "waiting" and self.thread and self.thread.is_alive():
+                return self.view_unlocked()
+            self.state, self.message = "waiting", ""
+            self.url = self.code = ""
+            self.thread = threading.Thread(target=self._run, name="magpie-ibroadcast-connect", daemon=True)
+            self.thread.start()
+        # Give the first code a moment to arrive, so the caller can open it.
+        for _ in range(50):
+            with self.lock:
+                if self.url or self.state != "waiting":
+                    break
+            time.sleep(0.1)
+        return self.view()
+
+    def view_unlocked(self):
+        return {"account": self._token_state(), "connecting": True, "url": self.url,
+                "code": self.code, "message": self.message}
+
+    def _run(self):
+        give_up_at = time.time() + self.total_seconds
+        try:
+            while time.time() < give_up_at:
+                device = request_device_code()
+                with self.lock:
+                    self.url = _with_scheme(device.get("verification_uri_complete")) or \
+                        _with_scheme(device.get("verification_uri"))
+                    self.code = device.get("user_code", "")
+                interval = max(int(device.get("interval", 5)), 1)
+                code_dies_at = time.time() + int(device.get("expires_in", 180))
+                while time.time() < code_dies_at and time.time() < give_up_at:
+                    result = exchange_device_code(device["device_code"])
+                    if result == "expired":
+                        break
+                    if result != "pending":
+                        save_token(result)
+                        self.log("ibroadcast: connected from the app")
+                        with self.lock:
+                            self.state, self.message = "connected", ""
+                        try:
+                            self.on_connected()
+                        except Exception as exc:
+                            self.log(f"ibroadcast: after connecting: {exc}")
+                        return
+                    time.sleep(interval)
+            with self.lock:
+                self.state = "expired"
+                self.message = "The approval page wasn't approved in time."
+        except IBroadcastError as exc:
+            self.log(f"ibroadcast: connecting failed: {exc} ({exc.detail})")
+            with self.lock:
+                self.state, self.message = "failed", str(exc)
+        except OSError as exc:
+            self.log(f"ibroadcast: connecting failed: {exc}")
+            with self.lock:
+                self.state, self.message = "failed", OFFLINE
 
 
 def login_cli(total_seconds=900):

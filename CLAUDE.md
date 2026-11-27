@@ -9,6 +9,8 @@ YouTube audio/video stash tool. Components:
 - `magpie_paths.py` — Where Magpie keeps its files on each OS
 - `magpie_ibroadcast.py` — iBroadcast backup module
 - `magpie_tags.py` — Audio tagging from filenames
+- `magpie_library.py` — Song index (beets) of the library folders, paired with iBroadcast tracks; rename, delete, Sync view
+- `desktop/` — Magpie.app (Tauri): the library window and menu bar icon; keeps the server running on 127.0.0.1:7865
 
 ## STOP — DEPLOY CHANGES YOURSELF
 After editing ANY file in this project, deploy the change. Never ask the user to do it.
@@ -24,7 +26,8 @@ After editing ANY file in this project, deploy the change. Never ask the user to
     the server log (`~/Library/Logs/Magpie/magpie.log`) shows `GET /jobs?url=…` from the page.
 
 - **Python changes (`magpie_server.py`, `magpie_jobs.py`, `magpie_tools.py`, `magpie_paths.py`,
-  `magpie_ibroadcast.py`, `magpie_tags.py`):** Restart the server yourself:
+  `magpie_ibroadcast.py`, `magpie_tags.py`, `magpie_library.py`):** Restart the server yourself
+  (Magpie.app runs it from this checkout and starts it again within seconds):
   ```
   make -C /Applications/Magpie restart
   ```
@@ -32,6 +35,12 @@ After editing ANY file in this project, deploy the change. Never ask the user to
   ```
   curl -sf http://127.0.0.1:7865/health
   ```
+
+- **Desktop app changes (`desktop/`):** Rebuild and reinstall Magpie.app yourself:
+  ```
+  make -C /Applications/Magpie install
+  ```
+  It ends by waiting for the server's health check.
 
 - **Never say** "restart the server", "reload the script", "bump the version", or any variant.
   Do it. Report that you did it.

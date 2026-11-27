@@ -22,12 +22,18 @@ never changes which version runs.
 ```bash
 # 1. Clone or copy to /Applications/Magpie (or anywhere you like)
 
-# 2. Install the bundled tools and the LaunchAgent
+# 2. Build and install Magpie.app (needs Python 3.11+, Node and Rust)
 make install
 
 # 3. Verify the server is running
 make status
 ```
+
+`make install` installs `/Applications/Magpie.app`. The app keeps the Magpie
+server running on `127.0.0.1:7865`, starts at login, and lives in the menu bar;
+closing its window hides it. Its window lists every song in your library
+folders, renames and deletes songs here and in iBroadcast together, and shows
+anything that differs between the two in its Sync view.
 
 Then install the userscript by opening this URL with Tampermonkey enabled:
 
@@ -270,12 +276,14 @@ jobs at once; any more wait their turn as `⌛ Queued…`.
 ## Makefile targets
 
 ```
-make install     Install LaunchAgent and start server
-make uninstall   Stop server and remove LaunchAgent
+make install     Build and install Magpie.app, and start it
+make uninstall   Quit Magpie and stop it starting at login
 make reinstall   Full reinstall
-make start       Start the server
-make stop        Stop the server
-make restart     Restart the server
+make app         Build Magpie.app (server bundled inside) without installing
+make deps        Create Magpie's Python venv with requirements.txt
+make start       Start Magpie, which starts the server
+make stop        Quit Magpie, which stops the server
+make restart     Restart the server (Magpie starts it again within seconds)
 make status      Check if server is running
 make check       Install any missing bundled tool and check each one runs
 make logs        Tail the server log

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Magpie
 // @namespace    com.magpie.stash
-// @version      2.8.0
+// @version      2.10.0
 // @description  One-click YouTube audio/video stash via local server
 // @match        https://www.youtube.com/*
 // @match        https://youtube.com/*
@@ -76,43 +76,48 @@
     return el;
   }
 
+  // The line under the video: what happened, the reason in plain words, and
+  // the buttons that help. tone is 'ok', 'warn' or 'error'.
   function showStashed(message, opts = {}) {
     const el = ensureStatusEl();
     el.replaceChildren();
     el.title = '';
     el._error = '';
-    el.style.cursor = '';
     hideErrorTip();
 
-    const failed = !!opts.failed;
-
+    const tone = opts.tone || (opts.failed ? 'error' : 'ok');
     const mark = document.createElement('span');
-    mark.textContent = failed ? '⚠' : '✓';
-    mark.style.cssText =
-      'font-weight: 700; margin-right: 8px; color: ' + (failed ? '#f87171' : '#4ade80') + ';';
+    mark.textContent = tone === 'ok' ? '✓' : tone === 'busy' ? '⌛' : '⚠';
+    mark.style.cssText = 'font-weight: 700; margin-right: 8px; color: ' +
+      ({ ok: '#4ade80', warn: '#fbbf24', error: '#f87171', busy: 'rgba(255,255,255,0.6)' })[tone] + ';';
 
     const label = document.createElement('span');
-    label.textContent = message || (failed ? 'Stash failed' : 'Stashed');
-    label.style.cssText = 'color: rgba(255,255,255,0.85); font-weight: 500;';
-
+    label.textContent = message || (tone === 'error' ? 'Not saved' : 'Saved');
+    label.style.cssText = 'color: rgba(255,255,255,0.88); font-weight: 500;';
     el.appendChild(mark);
     el.appendChild(label);
 
     if (opts.detail) {
-      // Hovering anywhere on the row reveals the full error, including
-      // multi-line output from yt-dlp.
-      el._error = String(opts.detail);
-      el.title = el._error;
-      el.style.cursor = 'help';
-      label.style.textDecoration = 'underline dotted rgba(255,255,255,0.45)';
-      label.style.textUnderlineOffset = '3px';
-
-      const hint = document.createElement('span');
-      hint.textContent = ' — hover for details';
-      hint.style.cssText = 'color: rgba(255,255,255,0.45); font-size: 12px;';
-      el.appendChild(hint);
+      const detail = document.createElement('div');
+      detail.textContent = String(opts.detail);
+      detail.style.cssText = 'color: rgba(255,255,255,0.65); margin-top: 4px; word-break: normal;';
+      el.appendChild(detail);
     }
 
+    if (opts.actions && opts.actions.length) {
+      const row = document.createElement('div');
+      row.style.cssText = 'display: flex; gap: 8px; margin-top: 8px;';
+      for (const action of opts.actions) {
+        const b = document.createElement('button');
+        b.textContent = action.label;
+        b.style.cssText = 'padding: 5px 12px; border: none; border-radius: 14px; font: 500 12.5px Roboto, Arial, sans-serif; ' +
+          'cursor: pointer; background: ' + (action.primary ? '#3ea6ff' : 'rgba(255,255,255,0.12)') + '; color: ' +
+          (action.primary ? '#0f0f0f' : '#fff') + ';';
+        b.addEventListener('click', () => action.run());
+        row.appendChild(b);
+      }
+      el.appendChild(row);
+    }
     el.style.display = 'block';
   }
 
@@ -232,28 +237,83 @@
   // Backup outcomes that keep the button out of ✅: the file saved locally,
   // but iBroadcast does not have it. The server sends the reason with each.
   const BACKUP_WARNINGS = {
-    unconfirmed: '⚠️ Not in iBroadcast',
-    failed: '⚠️ Backup failed',
-    no_login: '⚠️ Not backed up'
+    unconfirmed: '✅ Saved',
+    failed: '✅ Saved (not backed up)',
+    no_login: '✅ Saved (not backed up)'
   };
 
   function progressLabel(msg) {
     const phase = msg.phase;
     const pct = msg.percent;
-    if (phase === 'queued') return '⌛ Queued…';
+    if (phase === 'queued') return '⌛ Waiting its turn…';
     if (phase === 'installing') {
-      const count = msg.total > 1 ? ' ' + msg.current + '/' + msg.total : '';
-      return '⌛ Installing tools' + count + '…';
+      const count = msg.total > 1 ? ' ' + msg.current + ' of ' + msg.total : '';
+      return '⌛ Setting up Magpie (first time only)' + count + '…';
     }
     if (phase === 'starting') return '⌛ Starting…';
-    if (phase === 'loading') return '⌛ Loading…';
+    if (phase === 'loading') return '⌛ Reading playlist…';
     if (phase === 'downloading' && typeof pct === 'number') {
-      return '⌛ ' + Math.round(pct) + '%';
+      return '⌛ Downloading ' + Math.round(pct) + '%';
     }
     if (phase === 'extracting') return '⌛ Converting…';
-    if (phase === 'merging') return '⌛ Merging…';
-    if (phase === 'fixing') return '⌛ Finishing…';
-    return '⌛ Stashing…';
+    if (phase === 'merging' || phase === 'fixing') return '⌛ Finishing…';
+    return '⌛ Saving…';
+  }
+
+  // ---- Buttons on the status line --------------------------------------------
+
+  function post(path, body, onDone) {
+    fetchToken(function (token) {
+      if (!token) { onDone(null); return; }
+      GM_xmlhttpRequest({
+        method: 'POST', url: SERVER + path,
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
+        data: JSON.stringify(body || {}),
+        onload: function (r) { let d = null; try { d = JSON.parse(r.responseText); } catch (e) {} onDone(r.status === 200 ? d : null); },
+        onerror: function () { onDone(null); }
+      });
+    });
+  }
+
+  function connectAction() {
+    return { label: 'Connect iBroadcast…', primary: true, run: function () {
+      // Open the tab now, while the click still counts, then point it at the page.
+      const tab = window.open('about:blank', '_blank');
+      post('/ibroadcast/connect', {}, function (state) {
+        if (state && state.url && tab) tab.location.href = state.url;
+        else if (tab) tab.close();
+        showStashed(state && state.url ? 'Approve Magpie on the iBroadcast page that just opened.'
+                                       : 'Magpie couldn\'t reach iBroadcast to connect. Check your internet connection.',
+                    { tone: 'warn', detail: state && state.code ? 'If it asks for a code, enter ' + state.code + '.' : '' });
+      });
+    } };
+  }
+
+  function stopBackupsAction() {
+    return { label: 'Don\'t Back Up', run: function () {
+      post('/settings', { ibroadcast_upload: false }, function (ok) {
+        showStashed(ok ? 'Backups to iBroadcast are off. You can turn them back on in Magpie\'s Settings.'
+                       : 'Magpie couldn\'t change that setting. Try again in a moment.', { tone: ok ? 'ok' : 'warn' });
+      });
+    } };
+  }
+
+  function retryAction(btn) {
+    return { label: 'Try Again', primary: true, run: function () {
+      const last = btn._last;
+      if (last) stashViaServer(btn, last.url, last.name, last.format, last.playlist, last.folder);
+    } };
+  }
+
+  // The buttons for a failure the server explained with an action.
+  function actionsFor(btn, action) {
+    if (action === 'connect_ibroadcast') return [connectAction()];
+    if (action === 'retry') return [retryAction(btn)];
+    if (action === 'pick_folder') return [{ label: 'Choose a Folder', primary: true, run: function () {
+      const chev = btn.querySelector('.magpie-chevron');
+      if (chev) showFormatPopover(btn, chev, btn._formatKey);
+    } }];
+    return [];
   }
 
   // ---- Stash via local HTTP server ------------------------------------------
@@ -288,20 +348,35 @@
   // A stash is a job on the server. Creating it returns at once; the button
   // then follows the job's progress. Leaving the page only stops the
   // following, never the download, and the next page load picks it back up
-  // (see reattach).
-  function stashViaServer(btn, url, name, format, playlist, retried) {
+  // (see reattach). folder is a library folder chosen in the menu for this
+  // one stash, or null for the default.
+  // How long to wait for Magpie to answer before saying it isn't running.
+  const STARTING_WAIT_MS = 30000;
+
+  function magpieNotRunning(btn) {
+    setFailure(btn, '⚠️ Magpie isn\'t running', '');
+    showStashed('Magpie isn\'t running.', { tone: 'error',
+      detail: 'Open the Magpie app (it lives in the menu bar), then try again.', actions: [retryAction(btn)] });
+  }
+
+  function stashViaServer(btn, url, name, format, playlist, folder, retried, waitedSince) {
     clearFailure(btn);
+    btn._folder = null;  // a folder choice covers one stash only
+    btn._last = { url: url, name: name, format: format, playlist: playlist, folder: folder };
     setLabel(btn, '⌛ Starting…', { disabled: true, color: '#3f3f3f' });
-    LOG('sending stash request to local server', { url, name });
+    LOG('sending stash request to local server', { url, name, folder });
 
     fetchToken(function (token) {
       if (!token) {
+        // Magpie may be starting up: wait for it rather than failing at once.
+        const since = waitedSince || Date.now();
+        if (Date.now() - since < STARTING_WAIT_MS) {
+          setLabel(btn, '⌛ Starting Magpie…', { disabled: true, color: '#3f3f3f' });
+          setTimeout(function () { stashViaServer(btn, url, name, format, playlist, folder, retried, since); }, 2000);
+          return;
+        }
         LOG('no auth token available');
-        const why = 'No response from ' + SERVER +
-                    '\n\nStart it with:   make start' +
-                    '\nCheck it with:   make status';
-        setFailure(btn, '⚠️ No server', why);
-        showStashed('Magpie server not reachable', { failed: true, detail: why });
+        magpieNotRunning(btn);
         return;
       }
 
@@ -312,34 +387,31 @@
           'Content-Type': 'application/json',
           'Authorization': 'Bearer ' + token
         },
-        data: JSON.stringify({ url: url, name: name, format: format, playlist: !!playlist }),
+        data: JSON.stringify({ url: url, name: name, format: format, playlist: !!playlist, folder: folder || undefined }),
         onload: function (response) {
           // A restarted server has a new token; fetch it and try once more.
           if (response.status === 401 && !retried) {
             cachedToken = null;
-            stashViaServer(btn, url, name, format, playlist, true);
+            stashViaServer(btn, url, name, format, playlist, folder, true);
             return;
           }
           let job = null;
           try { job = JSON.parse(response.responseText); } catch (e) {}
           if (response.status !== 202 || !job || !job.id) {
-            const why = 'Server returned HTTP ' + response.status +
-                        '\n\n' + (response.responseText || '(no body)');
-            LOG('could not create job:', why);
-            setFailure(btn, '⚠️ Failed', why);
-            showStashed('Stash failed', { failed: true, detail: why });
+            LOG('could not create job:', response.status, response.responseText);
+            const explained = job && job.action && job.error;
+            setFailure(btn, '⚠️ Not saved', '');
+            showStashed(explained ? job.error : 'Magpie couldn\'t start this download.', { tone: 'error',
+              actions: explained ? actionsFor(btn, job.action) : [retryAction(btn)] });
             return;
           }
           LOG('job created:', job.id);
           watchJob(btn, job.id, playlist);
         },
-        onerror: function (response) {
-          const why = 'Could not reach ' + SERVER + '\n' +
-                      (response && response.statusText ? response.statusText : 'connection failed') +
-                      '\n\nCheck it with:   make status';
-          LOG('request error:', why);
-          setFailure(btn, '⚠️ Error', why);
-          showStashed('Stash failed', { failed: true, detail: why });
+        onerror: function () {
+          LOG('request error: Magpie did not answer');
+          cachedToken = null;
+          stashViaServer(btn, url, name, format, playlist, folder, retried, waitedSince || Date.now());
         }
       });
     });
@@ -369,7 +441,7 @@
   // seconds, and the job resumes after it, so a short outage is not a failure.
   const POLL_FAILURES_ALLOWED = 15;
 
-  function watchJob(btn, jobId, playlist) {
+  function watchJob(btn, jobId, playlist, earlierAt) {
     stopWatching(btn);
     // Long enough for the download plus up to 15 minutes waiting for
     // iBroadcast to list the upload.
@@ -394,16 +466,19 @@
     function handleMsg(msg) {
       if (msg.type === 'progress') {
         if (msg.phase === 'playlist_item') {
-          playlistInfo = msg.current + '/' + msg.total + ' — ';
-          setLabel(btn, '⌛ ' + msg.current + '/' + msg.total, { disabled: true, color: '#3f3f3f' });
+          playlistInfo = msg.current + ' of ' + msg.total + ' — ';
+          setLabel(btn, '⌛ Downloading ' + msg.current + ' of ' + msg.total, { disabled: true, color: '#3f3f3f' });
         } else if (msg.phase === 'backing_up' || msg.phase === 'confirming') {
           // Downloading has finished by this point, so drop the "12/12 — "
           // download prefix instead of stacking two counters on the button.
           playlistInfo = '';
           const many = typeof msg.current === 'number' && msg.total > 1;
-          const count = many ? ' ' + msg.current + '/' + msg.total : '';
+          const count = many ? ' ' + msg.current + ' of ' + msg.total : '';
           const what = msg.phase === 'confirming' ? '⌛ Waiting for iBroadcast' : '⌛ Backing up';
           setLabel(btn, what + count + '…', { disabled: true, color: '#3f3f3f' });
+          if (msg.phase === 'confirming') {
+            showStashed('Saved. Waiting for iBroadcast to show it; this can take a few minutes.', { tone: 'busy' });
+          }
         } else {
           const label = progressLabel(msg);
           if (playlistInfo) {
@@ -413,21 +488,32 @@
           }
         }
       } else if (msg.type === 'done') {
+        // A result from an earlier visit says when it happened, and leaves the
+        // button ready for a new stash.
+        const when = earlierAt ? 'At ' + new Date(earlierAt * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) + ': ' : '';
         const warning = msg.ok && BACKUP_WARNINGS[msg.backup_status];
         if (warning) {
-          // The local file saved fine, but iBroadcast does not have it, so
-          // this is a warning about the backup rather than a ✅.
+          // The file saved fine, but iBroadcast doesn't have it yet.
           LOG('saved, but not in iBroadcast:', msg.path, msg.backup_status);
-          setFailure(btn, warning, msg.backup_error);
-          showStashed(msg.message, { failed: true, detail: msg.backup_error });
+          const actions = msg.backup_status === 'no_login' ? [connectAction(), stopBackupsAction()]
+            : msg.backup_action === 'connect_ibroadcast' ? [connectAction()] : [];
+          const detail = msg.backup_status === 'failed' && msg.backup_action === 'retry'
+            ? msg.backup_error + ' You can upload it again from the Sync view in Magpie.' : msg.backup_error;
+          if (earlierAt) setLabel(btn, btn._defaultLabel || BASE_LABEL, { color: 'rgba(255,255,255,0.1)' });
+          else setLabel(btn, warning, { color: '#2a6a2a', keepChevron: true });
+          showStashed(when + msg.message + '.', { tone: 'warn', detail: detail, actions: actions });
         } else if (msg.ok) {
           LOG('saved:', msg.path);
-          setLabel(btn, '✅ Stashed', { color: '#2a6a2a' });
-          showStashed(msg.message);
+          if (earlierAt) setLabel(btn, btn._defaultLabel || BASE_LABEL, { color: 'rgba(255,255,255,0.1)' });
+          else setLabel(btn, msg.partial ? '⚠️ Partly saved' : '✅ Saved', { color: msg.partial ? '#7a5a1a' : '#2a6a2a', keepChevron: true });
+          showStashed(when + msg.message + '.', { tone: msg.partial ? 'warn' : 'ok',
+            actions: msg.partial ? [retryAction(btn)] : [] });
         } else {
           LOG('server error:', msg.error);
-          setFailure(btn, '⚠️ Failed', msg.error);
-          showStashed('Stash failed', { failed: true, detail: msg.error });
+          if (earlierAt) setLabel(btn, btn._defaultLabel || BASE_LABEL, { color: 'rgba(255,255,255,0.1)' });
+          else setFailure(btn, '⚠️ Not saved', '');
+          showStashed(when + (msg.error || 'Something went wrong inside Magpie.'), { tone: 'error',
+            actions: earlierAt ? [] : actionsFor(btn, msg.action || 'retry') });
         }
       }
     }
@@ -449,22 +535,20 @@
       if (btn._watch === watch) btn._watch = null;
     }
 
-    function fail(text, why) {
-      stop();
-      LOG('stopped following job', jobId + ':', why);
-      setFailure(btn, text, why);
-      showStashed('Stash status unknown', { failed: true, detail: why });
-    }
-
     function timedOut() {
       return Date.now() - startedAt > limitMs;
     }
 
+    // A slow download is never given up on: the job keeps going in Magpie,
+    // so the button keeps watching and says so.
+    let saidSlow = false;
     function failTimeout() {
-      fail('⚠️ Timeout', 'The server did not finish within ' +
-           (playlist ? '2 hours' : '30 minutes') + '.' +
-           '\nIt keeps working on it: reload this page to check again.' +
-           '\n\nCheck what it was doing:   make logs');
+      if (!saidSlow) {
+        saidSlow = true;
+        setLabel(btn, '⌛ Still working…', { disabled: true, color: '#3f3f3f' });
+        showStashed('This is taking longer than usual. Magpie is still on it; this page updates when it\'s done.', { tone: 'busy' });
+      }
+      watch.timer = setTimeout(poll, 5000);
     }
 
     // ---- push: read the server's NDJSON event stream as it arrives ----
@@ -560,16 +644,17 @@
       watch.timer = setTimeout(poll, POLL_MS);
     }
 
+    // Magpie stopped answering. The job is saved and carries on when Magpie
+    // is back, so keep trying; after a while, say what to do.
     function lostContact(detail) {
       failures += 1;
-      if (failures < POLL_FAILURES_ALLOWED) {
-        next();
-        return;
+      LOG('lost contact with Magpie:', detail);
+      if (failures === POLL_FAILURES_ALLOWED) {
+        setLabel(btn, '⌛ Reconnecting to Magpie…', { disabled: true, color: '#3f3f3f' });
+        showStashed('Magpie stopped answering.', { tone: 'warn',
+          detail: 'Open the Magpie app if it isn\'t running. This download picks up where it left off.' });
       }
-      fail('⚠️ Error', 'Lost contact with ' + SERVER + '\n' + detail +
-           '\n\nThe stash keeps going if the server is running:' +
-           '\nreload this page to see it.' +
-           '\n\nCheck it with:   make status');
+      watch.timer = setTimeout(poll, failures < POLL_FAILURES_ALLOWED ? POLL_MS : 5000);
     }
 
     function poll() {
@@ -595,8 +680,11 @@
             let job = null;
             try { job = JSON.parse(response.responseText); } catch (e) {}
             if (response.status !== 200 || !job || !job.message) {
-              fail('⚠️ Failed', 'Server returned HTTP ' + response.status +
-                   '\n\n' + (response.responseText || '(no body)'));
+              stop();
+              LOG('job unreadable:', response.status, response.responseText);
+              setFailure(btn, '⚠️ Not saved', '');
+              showStashed('Magpie lost track of this download.', { tone: 'error',
+                actions: [{ label: 'Stash Again', primary: true, run: function () { retryAction(btn).run(); } }] });
               return;
             }
             failures = 0;
@@ -632,10 +720,61 @@
           const job = found && found[kind];
           if (!job) return;
           LOG('reattaching', kind, 'button to job', job.id, '(' + job.state + ')');
-          watchJob(btn, job.id, job.playlist);
+          btn._last = { url: job.url, name: job.name, format: job.format, playlist: job.playlist, folder: job.folder };
+          const finished = job.state === 'done' || job.state === 'failed';
+          watchJob(btn, job.id, job.playlist, finished ? job.updated_at : null);
         }
       });
     });
+  }
+
+  // ---- Library folders ------------------------------------------------------
+  //
+  // The folders a stash can save into, as GET /folders lists them. The list
+  // is fetched each time a menu opens, so a folder added in the app shows up
+  // straight away; lastFolders keeps the latest copy for the prompt text.
+
+  let lastFolders = null;
+
+  function fetchFolders(callback, retried) {
+    fetchToken(function (token) {
+      if (!token) { callback(null); return; }
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url: SERVER + '/folders',
+        headers: { 'Authorization': 'Bearer ' + token },
+        onload: function (response) {
+          if (response.status === 401 && !retried) {
+            cachedToken = null;
+            fetchFolders(callback, true);
+            return;
+          }
+          let data = null;
+          try { data = JSON.parse(response.responseText); } catch (e) {}
+          if (response.status !== 200 || !data || !Array.isArray(data.folders)) {
+            LOG('could not list folders:', response.status);
+            callback(null);
+            return;
+          }
+          lastFolders = data.folders;
+          callback(lastFolders);
+        },
+        onerror: function () { callback(null); }
+      });
+    });
+  }
+
+  function defaultFolder(folders, format) {
+    const key = format === 'mp4' ? 'video_default' : 'audio_default';
+    return (folders || []).find((f) => f[key]) || null;
+  }
+
+  // " to Music" for the prompt, naming where this stash will be saved.
+  function destinationText(btn, format) {
+    const folders = lastFolders || [];
+    const chosen = btn._folder && folders.find((f) => f.path === btn._folder);
+    const target = chosen || defaultFolder(folders, format);
+    return target ? ' to ' + target.name : '';
   }
 
   // ---- Format popover -------------------------------------------------------
@@ -667,7 +806,7 @@
 
     for (const [fmt, label] of Object.entries(FORMATS)) {
       const item = document.createElement('div');
-      item.textContent = label;
+      item.textContent = (fmt === current ? '✓ ' : '\u2003') + label;
       item.style.cssText = `
         padding: 8px 16px;
         color: ${fmt === current ? '#3ea6ff' : 'rgba(255,255,255,0.85)'};
@@ -684,6 +823,46 @@
       popover.appendChild(item);
     }
 
+    // Save to: the library folders, with this format's default marked. The
+    // section uses the format items' hover shading and current-choice colour.
+    fetchFolders(function (folders) {
+      if (!folders || !folders.length || !popover.isConnected) return;
+      const def = defaultFolder(folders, current);
+      const chosen = btn._folder || (def && def.path);
+
+      const divider = document.createElement('div');
+      divider.style.cssText = 'border-top: 1px solid rgba(255,255,255,0.12); margin: 4px 0;';
+      const label = document.createElement('div');
+      label.textContent = 'Save to';
+      label.style.cssText = 'padding: 8px 16px 2px; font-size: 12px; color: rgba(255,255,255,0.5);';
+      popover.appendChild(divider);
+      popover.appendChild(label);
+
+      for (const folder of folders) {
+        const item = document.createElement('div');
+        const isDefault = def && folder.path === def.path;
+        item.textContent = (folder.path === chosen ? '✓ ' : '\u2003') + folder.name + (isDefault ? ' (usual folder)' : '') +
+          (folder.exists ? '' : ' (can\'t be found)');
+        item.title = folder.exists ? folder.display : 'Magpie can\'t find this folder. Fix it in the Magpie app.';
+        item.style.cssText = `
+          padding: 8px 16px;
+          color: ${!folder.exists ? 'rgba(255,255,255,0.35)' : folder.path === chosen ? '#3ea6ff' : 'rgba(255,255,255,0.85)'};
+          cursor: ${folder.exists ? 'pointer' : 'default'};
+          white-space: nowrap;
+        `;
+        if (folder.exists) {
+          item.addEventListener('mouseenter', () => { item.style.background = 'rgba(255,255,255,0.1)'; });
+          item.addEventListener('mouseleave', () => { item.style.background = 'transparent'; });
+          item.addEventListener('click', () => {
+            btn._folder = isDefault ? null : folder.path;
+            popover.remove();
+            LOG('next stash saves to', folder.path);
+          });
+        }
+        popover.appendChild(item);
+      }
+    });
+
     document.body.appendChild(popover);
 
     const dismiss = (e) => {
@@ -697,7 +876,7 @@
 
   // ---- Duplicate check + resolution dialog ---------------------------------
 
-  function checkDupe(token, name, format, callback) {
+  function checkDupe(token, name, format, folder, callback) {
     GM_xmlhttpRequest({
       method: 'POST',
       url: SERVER + '/check-dupe',
@@ -705,7 +884,7 @@
         'Content-Type': 'application/json',
         'Authorization': 'Bearer ' + token
       },
-      data: JSON.stringify({ name: name, format: format }),
+      data: JSON.stringify({ name: name, format: format, folder: folder || undefined }),
       onload: function (response) {
         try {
           var data = JSON.parse(response.responseText);
@@ -722,11 +901,13 @@
 
   const DUPE_DIALOG_ID = 'magpie-dupe-dialog';
 
-  function showDupeDialog(name, foundIn, onOverwrite, onRename, onCancel) {
+  function showDupeDialog(name, foundIn, folderName, onOverwrite, onRename, onCancel) {
     var old = document.getElementById(DUPE_DIALOG_ID);
     if (old) old.remove();
 
-    var where = foundIn.join(' and ');
+    var here = foundIn.indexOf('local') !== -1, there = foundIn.indexOf('ibroadcast') !== -1;
+    var where = here && there ? 'in ' + folderName + ' on this Mac and in iBroadcast'
+      : here ? 'in ' + folderName + ' on this Mac' : 'in iBroadcast';
 
     var overlay = document.createElement('div');
     overlay.id = DUPE_DIALOG_ID;
@@ -742,7 +923,7 @@
       'font-size:14px;line-height:1.5;box-shadow:0 12px 40px rgba(0,0,0,0.6);';
 
     var title = document.createElement('div');
-    title.textContent = 'Duplicate found';
+    title.textContent = 'You already have this song';
     title.style.cssText = 'font-size:16px;font-weight:600;margin-bottom:8px;';
 
     var msg = document.createElement('div');
@@ -755,7 +936,9 @@
     }
     // Built from nodes rather than innerHTML: YouTube enforces Trusted Types,
     // which rejects every innerHTML assignment made by a script.
-    msg.append(bold(name), ' already exists in ', bold(where), '.');
+    msg.append(bold(name), ' is already ' + where + '. ',
+      here ? 'Replace swaps the copy on this Mac for this one.'
+           : 'Stashing it again saves it on this Mac and uploads a second copy to iBroadcast.');
 
     var btnRow = document.createElement('div');
     btnRow.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;';
@@ -772,8 +955,8 @@
     }
 
     var cancelBtn = makeBtn('Cancel', 'rgba(255,255,255,0.1)', 'rgba(255,255,255,0.8)');
-    var renameBtn = makeBtn('Rename', 'rgba(255,255,255,0.1)', '#3ea6ff');
-    var overwriteBtn = makeBtn('Overwrite', '#b33', '#fff');
+    var renameBtn = makeBtn('Use Another Name', 'rgba(255,255,255,0.1)', '#3ea6ff');
+    var overwriteBtn = makeBtn(here ? 'Replace' : 'Stash Anyway', here ? '#b33' : 'rgba(255,255,255,0.18)', '#fff');
 
     function dismiss() { overlay.remove(); }
 
@@ -903,25 +1086,26 @@
       const url = window.location.href;
       const rawTitle = document.title.replace(/ - YouTube$/, '').trim();
       const safeDefault = rawTitle.replace(/[\/\\:*?"<>|]/g, '').trim();
+      const folder = wrap._folder || null;
 
       function promptAndStash(defaultName) {
-        const filename = window.prompt('Save as (without ' + ext + '):', defaultName);
+        const filename = window.prompt('Save' + destinationText(wrap, format) + ' as:\n(Tip: “Album_Song title” files it under that album.)', defaultName);
         if (!filename) return;
         const cleaned = filename.trim();
         if (!cleaned) return;
 
         fetchToken(function (token) {
           if (!token) {
-            stashViaServer(wrap, url, cleaned, format);
+            stashViaServer(wrap, url, cleaned, format, false, folder);
             return;
           }
-          checkDupe(token, cleaned, format, function (result) {
+          checkDupe(token, cleaned, format, folder, function (result) {
             if (!result.duplicate) {
-              stashViaServer(wrap, url, cleaned, format);
+              stashViaServer(wrap, url, cleaned, format, false, folder);
               return;
             }
-            showDupeDialog(cleaned, result.found_in,
-              function () { stashViaServer(wrap, url, cleaned, format); },
+            showDupeDialog(cleaned, result.found_in, destinationText(wrap, format).slice(4) || 'your folder',
+              function () { stashViaServer(wrap, url, cleaned, format, false, folder); },
               function () { promptAndStash(cleaned); },
               function () {}
             );
@@ -1046,7 +1230,7 @@
       const params = new URLSearchParams(window.location.search);
       const listId = params.get('list');
       if (!listId) {
-        flash(wrap, '⚠️ No playlist', '#7a2a2a', 3000);
+        flash(wrap, '⚠️ Open a playlist first', '#7a2a2a', 3000);
         return;
       }
       const playlistUrl = 'https://www.youtube.com/playlist?list=' + listId;
@@ -1056,11 +1240,12 @@
       const safeTitle = playlistTitle.replace(/[\/\\:*?"<>|]/g, '').trim();
       const format = getFormat(wrap._formatKey);
       const ext = '.' + format;
-      const folderName = window.prompt('Save playlist as folder (format: ' + format.toUpperCase() + '):', safeTitle);
+      const folder = wrap._folder || null;
+      const folderName = window.prompt('Save this playlist' + destinationText(wrap, format) + ', in a new folder named:', safeTitle);
       if (!folderName) return;
       const cleaned = folderName.trim();
       if (!cleaned) return;
-      stashViaServer(wrap, playlistUrl, cleaned, format, true);
+      stashViaServer(wrap, playlistUrl, cleaned, format, true, folder);
     });
 
     chevron.addEventListener('click', (e) => {
@@ -1230,6 +1415,7 @@
 
   inject();
   setInterval(inject, 300);
+  fetchFolders(function () {});  // so the first prompt can name its folder
 
   // YouTube fires these during SPA navigation at different stages of DOM rebuild.
   for (const evt of ['yt-navigate-finish', 'yt-page-data-updated']) {

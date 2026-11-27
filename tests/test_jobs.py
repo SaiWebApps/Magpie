@@ -42,8 +42,8 @@ def free_port():
 
 
 def shown(path):
-    """How the server displays a folder in its messages."""
-    return magpie_server.display_path(Path(path))
+    """How the server names a folder in its messages."""
+    return magpie_server.folder_label(Path(path))
 
 
 class Server:
@@ -71,7 +71,7 @@ class Server:
                         MAGPIE_FAKE_ARGV_LOG=str(self.tmp / "argv.jsonl"),
                         MAGPIE_FAKE_DELAY=delay)
         for key in ("MAGPIE_FAKE_UPLOAD_LOG", "MAGPIE_TEST_REAL", "MAGPIE_FAKE_DROP",
-                    "MAGPIE_FAKE_PROCESSING", "MAGPIE_FAKE_CONFIRM_TIMEOUT"):
+                    "MAGPIE_FAKE_PROCESSING", "MAGPIE_FAKE_CONFIRM_TIMEOUT", "BEETSDIR"):
             full_env.pop(key, None)
         if upload_log:
             full_env["MAGPIE_FAKE_UPLOAD_LOG"] = str(upload_log)
@@ -245,7 +245,7 @@ class JobQueueTests(ServerTestCase):
         done = messages[-1]
         self.assertTrue(done["ok"])
         self.assertNotIn("backup_status", done)
-        self.assertEqual(done["message"], f"Saved to {shown(self.tmp / 'audio')} · in iBroadcast")
+        self.assertEqual(done["message"], f"Saved to {shown(self.tmp / 'audio')} · backed up to iBroadcast")
         self.assertEqual(done["path"], str(self.tmp / "audio" / "Stages.mp3"))
         self.assertEqual(self.files("Stages"), ["Stages.mp3"])
 
@@ -294,7 +294,7 @@ class JobQueueTests(ServerTestCase):
         second = self.start(delay="0.05", upload_log=uploads)
         finished = second.wait_for(job["id"], lambda j: j["state"] in ("done", "failed"))
         self.assertEqual(finished["state"], "done")
-        self.assertEqual(finished["message"]["message"], f"Saved to {shown(self.tmp / 'audio')} · in iBroadcast")
+        self.assertEqual(finished["message"]["message"], f"Saved to {shown(self.tmp / 'audio')} · backed up to iBroadcast")
         self.assertEqual(self.files("Resume"), ["Resume.mp3"])
         self.assertEqual(uploads.read_text().splitlines(), ["Resume.mp3"])
         log = second.log_path.read_text(encoding="utf-8")
@@ -328,7 +328,8 @@ class JobQueueTests(ServerTestCase):
         _, job = self.create(server, "fail", "Broken")
         done = server.stream("GET", f"/jobs/{job['id']}/events")[-1]
         self.assertFalse(done["ok"])
-        self.assertIn("Video unavailable", done["error"])
+        self.assertEqual(done["error"], magpie_server.YOUTUBE_REFUSED)
+        self.assertEqual(done["action"], "retry")
         self.assertEqual(server.call("GET", f"/jobs/{job['id']}")[1]["state"], "failed")
 
     def test_playlist_job_counts_items(self):
@@ -340,8 +341,7 @@ class JobQueueTests(ServerTestCase):
         counts = [(m["current"], m["total"]) for m in messages if m.get("phase") == "playlist_item"]
         self.assertEqual(counts[-1], (3, 3))
         self.assertTrue(messages[-1]["ok"])
-        self.assertEqual(messages[-1]["message"],
-                         f"Stashed 3 tracks to {shown(self.tmp / 'audio' / 'Mix')} · iBroadcast backup is off")
+        self.assertEqual(messages[-1]["message"], "Saved 3 songs to audio › Mix")
         self.assertEqual(sorted(p.name for p in (self.tmp / "audio" / "Mix").iterdir()),
                          ["item1.mp3", "item2.mp3", "item3.mp3"])
 
@@ -360,16 +360,16 @@ class IBroadcastConfirmationTests(ServerTestCase):
         done = self.stash(server, "off", "Off")[-1]
         self.assertTrue(done["ok"])
         self.assertNotIn("backup_status", done)
-        self.assertEqual(done["message"], f"Saved to {shown(self.tmp / 'audio')} · iBroadcast backup is off")
+        self.assertEqual(done["message"], f"Saved to {shown(self.tmp / 'audio')}")
 
     def test_missing_login_warns(self):
         server = self.start(backup=True)          # on, but no token stored
         done = self.stash(server, "nologin", "NoLogin")[-1]
         self.assertTrue(done["ok"])
         self.assertEqual(done["backup_status"], "no_login")
-        self.assertIn("make ibroadcast-login", done["backup_error"])
-        self.assertEqual(done["message"],
-                         f"Saved to {shown(self.tmp / 'audio')} · not backed up (no iBroadcast login)")
+        self.assertEqual(done["backup_action"], "connect_ibroadcast")
+        self.assertEqual(done["backup_error"], "Not backed up: Magpie isn't connected to iBroadcast.")
+        self.assertEqual(done["message"], f"Saved to {shown(self.tmp / 'audio')} · not backed up")
 
     def test_upload_never_listed_warns(self):
         uploads = self.tmp / "uploads.txt"
@@ -380,8 +380,8 @@ class IBroadcastConfirmationTests(ServerTestCase):
         self.assertIn("confirming", phases(messages))
         self.assertTrue(done["ok"])
         self.assertEqual(done["backup_status"], "unconfirmed")
-        self.assertIn("Dropped.mp3", done["backup_error"])
-        self.assertEqual(done["message"], f"Saved to {shown(self.tmp / 'audio')} · not in iBroadcast yet")
+        self.assertIn("Magpie keeps checking", done["backup_error"])
+        self.assertEqual(done["message"], f"Saved to {shown(self.tmp / 'audio')} · waiting for iBroadcast to show it")
         self.assertEqual(uploads.read_text().splitlines(), ["Dropped.mp3"])
 
     def test_already_listed_is_skipped(self):
@@ -398,7 +398,7 @@ class IBroadcastConfirmationTests(ServerTestCase):
         (self.tmp / "ibroadcast-sent.json").write_text(json.dumps({self.fake_md5("Lost"): 0}))
         server = self.start(upload_log=uploads)
         done = self.stash(server, "lost", "Lost")[-1]
-        self.assertEqual(done["message"], f"Saved to {shown(self.tmp / 'audio')} · in iBroadcast")
+        self.assertEqual(done["message"], f"Saved to {shown(self.tmp / 'audio')} · backed up to iBroadcast")
         self.assertEqual(uploads.read_text().splitlines(), ["Lost.mp3"])
 
     def test_sent_moments_ago_is_waited_for_not_sent_twice(self):
@@ -411,7 +411,7 @@ class IBroadcastConfirmationTests(ServerTestCase):
         # The earlier copy finishes processing and shows up in the library.
         Path(str(uploads) + ".json").write_text(json.dumps({self.fake_md5("Fresh"): ["Fresh", 1, 0]}))
         finished = server.wait_for(job["id"], lambda j: j["state"] in ("done", "failed"))
-        self.assertEqual(finished["message"]["message"], f"Saved to {shown(self.tmp / 'audio')} · in iBroadcast")
+        self.assertEqual(finished["message"]["message"], f"Saved to {shown(self.tmp / 'audio')} · backed up to iBroadcast")
         self.assertFalse(uploads.exists())
 
 

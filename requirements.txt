@@ -1,0 +1,7 @@
+# The song index behind the library app (magpie_library.py). The server runs
+# without these, with no index; tests that need them are skipped.
+# Needs Python 3.11 or later (watchdog). `make deps` installs them into
+# Magpie's own venv.
+beets==2.14.1
+watchdog==7.1.1
+Send2Trash==2.2.0

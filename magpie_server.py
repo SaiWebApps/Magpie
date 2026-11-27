@@ -11,6 +11,17 @@ Endpoints:
   POST /stash             — queues a download and streams it (for userscripts
                             older than 2.5.0)
   POST /check-dupe        — is this name already saved or uploaded?
+  GET  /folders           — the library folders and the two defaults
+  POST /folders           — put a folder on the list
+  POST /folders/remove    — take a folder off the list (files untouched)
+  POST /folders/default   — make a listed folder the audio or video default
+  GET  /library           — every indexed song with its iBroadcast pairing
+  POST /library/pair      — pair unpaired songs with iBroadcast tracks now
+  POST /library/rename    — rename a song's file, tags and iBroadcast track
+  POST /library/delete    — Trash songs' files and delete their tracks for good
+  GET  /library/sync      — every difference between the folders and iBroadcast
+  POST /library/sync/apply — resolve differences: fix_tags, use_ibroadcast_name,
+                            send, upload, delete, delete_remote
 
 Downloads run as jobs (magpie_jobs.py), so closing the page that started one
 does not stop it, and jobs unfinished at shutdown resume on the next start.
@@ -36,14 +47,16 @@ import socket
 import socketserver
 import subprocess
 import sys
+import time
 import traceback
 import urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 
 import magpie_ibroadcast
 import magpie_jobs
+import magpie_library
 import magpie_paths
 import magpie_tags
 import magpie_tools
@@ -52,6 +65,19 @@ import magpie_tools
 # (as the tests do) opens no database and starts no threads.
 JOBS = None
 RUNNER = None
+
+# The song index and the watcher that keeps it current, when beets and
+# watchdog are installed. Also created in main().
+LIBRARY = None
+WATCHER = None
+EDITOR = None
+
+# Connecting to iBroadcast from the app or the Stash button.
+CONNECTION = magpie_ibroadcast.Connection(lambda m: dlog(m))
+
+# How often to ask iBroadcast whether its library changed (one small status
+# request); the Sync view is recounted only when it did.
+REMOTE_CHECK_SECONDS = 5 * 60
 
 VERSION = "2.0-http"
 
@@ -87,9 +113,15 @@ DEFAULT_ALBUM_ALIASES = magpie_tags.DEFAULT_ALBUM_ALIASES
 LOG_PATH = DIRS.log_file
 TOKEN_PATH = DIRS.server_token
 LISTEN_HOST = "127.0.0.1"
-LISTEN_PORT = 7865
+# MAGPIE_PORT moves the server for an isolated run (a test of the bundled
+# server); the Stash button always calls 7865.
+LISTEN_PORT = int(os.environ.get("MAGPIE_PORT") or 7865)
 
-ALLOWED_ORIGINS = {"https://www.youtube.com", "https://youtube.com"}
+# Pages allowed to call the server from a browser: YouTube (the Stash
+# button), and the desktop app's window (tauri://localhost on macOS and
+# Linux, http://tauri.localhost on Windows, and Vite's dev server).
+ALLOWED_ORIGINS = {"https://www.youtube.com", "https://youtube.com",
+                   "tauri://localhost", "http://tauri.localhost", "http://localhost:1420"}
 
 AUTH_TOKEN = secrets.token_urlsafe(32)
 
@@ -129,11 +161,34 @@ def dlog(msg):
 
 
 def display_path(p: Path) -> str:
-    """Render a path with the home folder collapsed to ~ for display."""
-    try:
-        return os.path.join("~", str(p.relative_to(HOME)))
-    except ValueError:
-        return str(p)
+    """A folder's place as Finder shows it: "Users › sam › Music"."""
+    return " › ".join(Path(p).parts[1:]) or str(p)
+
+
+# Folders shown by another name: Magpie saves videos into the Mac's Movies folder.
+FOLDER_NAMES = {Path.home() / "Movies": "Videos"}
+
+
+def folder_label(p: Path) -> str:
+    """The name a person knows a folder by: "Music", "Videos"."""
+    return FOLDER_NAMES.get(Path(p)) or Path(p).name or str(p)
+
+
+def user_error(message, action="retry"):
+    """An error reply the app and the Stash button show as it is: plain words,
+    plus the action whose button fixes it. Replies without an action are
+    protocol errors that the screens show as a general failure."""
+    return {"error": message, "action": action}
+
+
+# What a person sees when YouTube refuses a download. yt-dlp's own output
+# and the command line go to the log only.
+YOUTUBE_REFUSED = ("YouTube wouldn't let Magpie download this. The video may be private, "
+                   "age-restricted or not available where you are. Try again in a few minutes.")
+TOOLS_FAILED = ("Magpie needs to download a few things the first time it's used, and couldn't. "
+                "Check your internet connection, then try again.")
+START_FAILED = "Magpie couldn't start the download. Try again."
+FOLDER_GONE = "The folder you picked isn't in Magpie's list anymore. Pick another from the ▾ menu."
 
 
 def _coerce_dir(value, default: Path) -> Path:
@@ -170,6 +225,18 @@ def _coerce_aliases(value, default: dict) -> dict:
     return clean or default
 
 
+def _coerce_folders(value) -> list:
+    """Accept a list of absolute folder paths; anything else is dropped."""
+    if not isinstance(value, list):
+        return []
+    folders = []
+    for item in value:
+        folder = _coerce_dir(item, None)
+        if folder is not None and folder not in folders:
+            folders.append(folder)
+    return folders
+
+
 def _config_defaults():
     return {
         "audio_dir": DEFAULT_AUDIO_DIR,
@@ -178,6 +245,7 @@ def _config_defaults():
         "youtube_player_client": DEFAULT_YT_PLAYER_CLIENT,
         "tag_from_filename": DEFAULT_TAG_FROM_FILENAME,
         "album_aliases": dict(DEFAULT_ALBUM_ALIASES),
+        "library_folders": [],
     }
 
 
@@ -219,7 +287,273 @@ def load_config():
                                           DEFAULT_TAG_FROM_FILENAME),
         "album_aliases": _coerce_aliases(data.get("album_aliases"),
                                          dict(DEFAULT_ALBUM_ALIASES)),
+        "library_folders": _coerce_folders(data.get("library_folders")),
     }
+
+
+# Every change to config.json goes through this lock, so two requests that
+# each read, change and write the file cannot lose one another's change.
+_CONFIG_LOCK = Lock()
+
+
+def read_config_file():
+    """The config file as written, or {} when it is missing or unreadable.
+
+    Changes start from this rather than from load_config(), so keys the user
+    wrote by hand survive exactly as they are."""
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError, OSError, UnicodeDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_config_file(data):
+    """Replace config.json in one step, so a reader never sees half a file."""
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, CONFIG_PATH)
+
+
+# ---------------------------------------------------------------------------
+# Library folders
+# ---------------------------------------------------------------------------
+
+def library_folders(config):
+    """Every folder Magpie saves into: the audio default, the video default,
+    then the others, each once."""
+    folders = []
+    for folder in (config["audio_dir"], config["video_dir"], *config["library_folders"]):
+        if folder not in folders:
+            folders.append(folder)
+    return folders
+
+
+def folders_view(config):
+    """The folder list as the userscript and the app show it."""
+    return {"folders": [{
+        "path": str(folder),
+        "name": folder_label(folder),
+        "display": display_path(folder),
+        "exists": folder.is_dir(),
+        "audio_default": folder == config["audio_dir"],
+        "video_default": folder == config["video_dir"],
+    } for folder in library_folders(config)]}
+
+
+def seed_library_folders(jobs):
+    """Write library_folders the first time the server runs without it.
+
+    The list starts from the two defaults and the folder of every path a
+    finished stash saved. It is never filled by searching the disk, which
+    would also find audio that Magpie did not download."""
+    with _CONFIG_LOCK:
+        raw = read_config_file()
+        if "library_folders" in raw:
+            return
+        config = load_config()
+        folders = library_folders(config)
+        for saved in jobs.saved_paths():
+            folder = Path(saved).parent
+            if folder.is_absolute() and folder not in folders:
+                folders.append(folder)
+        raw["library_folders"] = [str(folder) for folder in folders]
+        write_config_file(raw)
+    dlog(f"library folders: {raw['library_folders']}")
+
+
+def add_library_folder(path_text):
+    """Put a folder on the list. Returns user_error(...) or None."""
+    folder = _coerce_dir(path_text, None)
+    if folder is None or not folder.is_dir():
+        return user_error("That isn't a folder Magpie can use. Choose a folder.", "choose_folder")
+    with _CONFIG_LOCK:
+        raw = read_config_file()
+        listed = _coerce_folders(raw.get("library_folders"))
+        if folder not in listed:
+            raw["library_folders"] = [str(f) for f in listed + [folder]]
+            write_config_file(raw)
+    return None
+
+
+def remove_library_folder(path_text):
+    """Take a folder off the list; its files are never touched. Returns
+    user_error(...) or None."""
+    folder = _coerce_dir(path_text, None)
+    config = load_config()
+    if folder is None or folder not in library_folders(config):
+        return user_error("That folder isn't in Magpie's list anymore.", "refresh")
+    if folder in (config["audio_dir"], config["video_dir"]):
+        kind = "audio" if folder == config["audio_dir"] else "video"
+        return user_error(f"{kind.title()} downloads go to “{folder_label(folder)}”. "
+                          f"Choose another folder for {kind} downloads first.", "none")
+    with _CONFIG_LOCK:
+        raw = read_config_file()
+        raw["library_folders"] = [str(f) for f in _coerce_folders(raw.get("library_folders"))
+                                  if f != folder]
+        write_config_file(raw)
+    return None
+
+
+def set_default_folder(kind, path_text):
+    """Make a listed folder the audio or video default. Returns
+    user_error(...) or None. The old default stays on the list."""
+    if kind not in ("audio", "video"):
+        return {"error": "kind must be audio or video"}
+    folder = _coerce_dir(path_text, None)
+    config = load_config()
+    if folder is None or folder not in library_folders(config):
+        return user_error("That folder isn't in Magpie's list anymore.", "refresh")
+    if not folder.is_dir():
+        return user_error(f"Magpie can't find “{folder_label(folder)}”. Locate it first.", "locate_folder")
+    with _CONFIG_LOCK:
+        raw = read_config_file()
+        raw["library_folders"] = [str(f) for f in library_folders(config)]
+        raw[f"{kind}_dir"] = str(folder)
+        write_config_file(raw)
+    return None
+
+
+# When a Stash button on YouTube last talked to Magpie (0: not since start).
+STASH_BUTTONS_SEEN = [0.0]
+
+
+def settings_view():
+    """The settings a person can change in the app, by name."""
+    config = load_config()
+    return {"ibroadcast_upload": config["ibroadcast_upload"],
+            "tag_from_filename": config["tag_from_filename"],
+            "album_aliases": config["album_aliases"],
+            "stash_buttons_seen": STASH_BUTTONS_SEEN[0] > 0}
+
+
+def save_settings(body):
+    """Change any of the settings in settings_view(); other keys are ignored."""
+    with _CONFIG_LOCK:
+        raw = read_config_file()
+        for key in ("ibroadcast_upload", "tag_from_filename"):
+            if isinstance(body.get(key), bool):
+                raw[key] = body[key]
+        if isinstance(body.get("album_aliases"), dict):
+            raw["album_aliases"] = {str(k).strip(): str(v).strip() for k, v in body["album_aliases"].items()
+                                    if str(k).strip() and str(v).strip()}
+        write_config_file(raw)
+    dlog(f"settings: {body}")
+    return settings_view()
+
+
+def stash_folder(path_text, config):
+    """The listed folder a stash asked for, or None if it is not listed."""
+    folder = _coerce_dir(path_text, None)
+    return folder if folder is not None and folder in library_folders(config) else None
+
+
+# ---------------------------------------------------------------------------
+# The song index
+# ---------------------------------------------------------------------------
+
+def library_rescan():
+    """Rescan the library folders, after the list changed or at startup."""
+    if LIBRARY is None:
+        return
+    if WATCHER is not None:
+        WATCHER.refresh()
+    LIBRARY.scan(library_folders(load_config()))
+    # Pair at once, so a folder's songs never show as only in iBroadcast while
+    # pairing waits for the next check.
+    if magpie_ibroadcast.load_token() is not None and LIBRARY.counts()["unpaired"]:
+        try:
+            library_pair()
+        except magpie_ibroadcast.IBroadcastError as exc:
+            dlog(f"library: pairing after rescan failed: {exc} ({exc.detail})")
+
+
+def library_pair():
+    """Pair unpaired songs with iBroadcast tracks. Returns the counts, or
+    raises IBroadcastError when iBroadcast cannot be reached or there is no
+    login."""
+    token = magpie_ibroadcast.usable_token(dlog)
+    if token is None:
+        raise magpie_ibroadcast.not_connected()
+    return LIBRARY.pair(magpie_ibroadcast.fetch_library(token), magpie_ibroadcast.library_md5s(token))
+
+
+def editor_settings():
+    """What the library editor needs from the current settings: the file-name
+    cleaner, the album aliases, and the bundled ffmpeg."""
+    return sanitize, load_config()["album_aliases"], str(magpie_tools.tool_paths()["ffmpeg"])
+
+
+def start_library():
+    """Open the song index, scan and pair it in the background, and watch the
+    library folders. Without beets the server runs with no index."""
+    global LIBRARY, WATCHER, EDITOR
+    if not magpie_library.AVAILABLE:
+        dlog(f"library: unavailable ({magpie_library.MISSING_REASON})")
+        return
+    LIBRARY = magpie_library.SongIndex(log=dlog)
+    EDITOR = magpie_library.LibraryEditor(LIBRARY, magpie_ibroadcast, magpie_tags, editor_settings, dlog)
+
+    def after_connecting():
+        if LIBRARY.counts()["unpaired"]:
+            library_pair()
+        EDITOR.retry_waiting(("connect_ibroadcast",))
+
+    CONNECTION.on_connected = lambda: Thread(target=after_connecting, name="magpie-after-connect", daemon=True).start()
+    try:
+        WATCHER = magpie_library.FolderWatcher(LIBRARY, lambda: library_folders(load_config()), dlog)
+    except ImportError as exc:
+        dlog(f"library: folder watching unavailable ({exc})")
+
+    def first_scan():
+        try:
+            library_rescan()
+            if WATCHER is not None:
+                WATCHER.start()
+            if LIBRARY.counts()["unpaired"]:
+                library_pair()
+        except Exception as exc:  # the index is a convenience; never stop the server
+            dlog(f"library: startup scan or pairing failed: {exc}\n{traceback.format_exc()}")
+        while True:
+            try:
+                if magpie_ibroadcast.load_token() is not None:
+                    # Songs iBroadcast hadn't shown yet get paired once it does.
+                    if LIBRARY.counts()["unpaired"]:
+                        library_pair()
+                    # Backups and renames that failed while iBroadcast was out of reach.
+                    EDITOR.retry_waiting(("retry",))
+                    if EDITOR.check_remote():
+                        dlog(f"library: iBroadcast changed; sync counts {EDITOR.last_counts}")
+            except Exception as exc:
+                dlog(f"library: could not check iBroadcast for changes: {exc} {getattr(exc, 'detail', '')}")
+            time.sleep(REMOTE_CHECK_SECONDS)
+
+    Thread(target=first_scan, name="magpie-library-scan", daemon=True).start()
+
+
+def index_stash(paths, folder, track_ids, backup_status="", backup_detail=("", "")):
+    """Add a finished stash's files to the index, paired when the backup
+    confirmed their track ids. A backup that didn't happen is kept on the
+    song, so Magpie backs it up once iBroadcast is connected or reachable."""
+    if LIBRARY is None or not paths:
+        return
+    try:
+        LIBRARY.add_files(paths, folder, track_ids)
+        text, action = backup_detail if isinstance(backup_detail, tuple) else (backup_detail, "retry")
+        if backup_status in ("failed", "no_login", "unconfirmed"):
+            for path in paths:
+                item = LIBRARY.find(path)
+                if item is not None and item.get("pair_state") != "paired":
+                    item["ib_state"] = "unverified" if backup_status == "unconfirmed" else "failed"
+                    item["ib_message"] = text
+                    item["ib_action"] = "connect_ibroadcast" if backup_status == "no_login" else (action or "retry")
+                    item.store()
+    except Exception as exc:
+        dlog(f"library: could not index {paths}: {exc}")
 
 
 def ensure_config_file():
@@ -249,12 +583,12 @@ def ensure_config_file():
 # ---------------------------------------------------------------------------
 
 BACKUP_SUFFIXES = {
-    "confirmed": " · in iBroadcast",
+    "confirmed": " · backed up to iBroadcast",
     "skipped": " · already in iBroadcast",
-    "unconfirmed": " · not in iBroadcast yet",
-    "failed": " · iBroadcast backup failed",
-    "no_login": " · not backed up (no iBroadcast login)",
-    "off": " · iBroadcast backup is off",
+    "unconfirmed": " · waiting for iBroadcast to show it",
+    "failed": " · not backed up yet",
+    "no_login": " · not backed up",
+    "off": "",
 }
 
 # Backup outcomes where the local file is fine but iBroadcast does not have
@@ -275,12 +609,13 @@ def tag_downloads(paths, config, ffmpeg, is_audio):
     magpie_tags.tag_all(paths, ffmpeg, aliases, dlog)
 
 
-def run_backup(paths, enabled, is_audio, send_progress):
+def run_backup(paths, enabled, is_audio, send_progress, track_ids=None):
     """Back up finished files to iBroadcast and wait until it lists them.
 
     Returns (message_suffix, status, detail). Video is never sent, so it adds
     nothing; audio always says where it stands in iBroadcast, including when
-    backup is switched off."""
+    backup is switched off. track_ids, when given, receives the iBroadcast
+    track id of each file the library lists."""
     if not is_audio:
         return "", "video", ""
     if not enabled:
@@ -291,19 +626,19 @@ def run_backup(paths, enabled, is_audio, send_progress):
         send_progress({"type": "progress", "phase": phase,
                        "current": done, "total": total})
 
-    status, detail = magpie_ibroadcast.backup(paths, dlog, on_progress)
+    status, detail, action = magpie_ibroadcast.backup(paths, dlog, on_progress, track_ids=track_ids)
     dlog(f"ibroadcast backup: {status} — {detail}")
-    return BACKUP_SUFFIXES.get(status, ""), status, detail
+    return BACKUP_SUFFIXES.get(status, ""), status, (detail, action)
 
 
 def attach_backup_error(done, status, detail):
-    """Carry a backup warning into the done payload.
-
-    The userscript shows it as a warning with the reason on hover, so the text
-    has to survive the trip rather than only reaching the server log."""
+    """Carry a backup warning into the done payload: the reason in plain words
+    and the action whose button helps (connect_ibroadcast, retry)."""
     if status in BACKUP_WARNINGS:
+        text, action = detail if isinstance(detail, tuple) else (detail, "retry")
         done["backup_status"] = status
-        done["backup_error"] = detail or "iBroadcast does not have this file"
+        done["backup_error"] = text or "iBroadcast doesn't have this song yet."
+        done["backup_action"] = action
     return done
 
 
@@ -419,7 +754,7 @@ def download_argv(tools, config, url, output_template, is_audio, extra=()):
             "--progress-template", DOWNLOAD_TEMPLATE,
             "--progress-template", POSTPROCESS_TEMPLATE,
             "--print", FILE_TEMPLATE,
-            *format_args, "--no-playlist", *extra,
+            *format_args, "--no-playlist", "--force-overwrites", *extra,
             "-o", output_template, "--", url]
 
 
@@ -462,9 +797,11 @@ def run_download(argv, on_progress):
     return proc.returncode, files, tail
 
 
-def describe_failure(code, tail, argv):
+def log_failure(code, tail, argv):
+    """Put a failed download's own output and command line in the log; the
+    person sees YOUTUBE_REFUSED instead."""
     text = "\n".join(tail[-12:]) if tail else f"exit code {code}"
-    return text + f"\n\n[ran: {shlex.join(argv)}]"
+    dlog(f"download failed (exit {code}):\n{text}\n[ran: {shlex.join(argv)}]")
 
 
 # ---------------------------------------------------------------------------
@@ -504,6 +841,8 @@ class MagpieHandler(BaseHTTPRequestHandler):
     def _set_cors_headers(self):
         """Set CORS headers if the Origin is allowed."""
         origin = self.headers.get("Origin", "")
+        if origin in ("https://www.youtube.com", "https://youtube.com"):
+            STASH_BUTTONS_SEEN[0] = time.time()
         if origin in ALLOWED_ORIGINS:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -543,6 +882,22 @@ class MagpieHandler(BaseHTTPRequestHandler):
             self._handle_token()
         elif path == "/magpie.user.js":
             self._handle_userscript()
+        elif path == "/folders":
+            self._handle_folders_get()
+        elif path == "/library":
+            self._handle_library_get()
+        elif path == "/library/sync":
+            self._handle_library_sync()
+        elif path == "/ibroadcast":
+            if self._check_auth():
+                self._send_json(200, CONNECTION.view())
+            else:
+                self._send_json(401, {"error": "unauthorized"})
+        elif path == "/settings":
+            if self._check_auth():
+                self._send_json(200, settings_view())
+            else:
+                self._send_json(401, {"error": "unauthorized"})
         elif parts[0] == "jobs":
             self._handle_jobs_get(parts)
         else:
@@ -557,7 +912,12 @@ class MagpieHandler(BaseHTTPRequestHandler):
             body = USERSCRIPT_PATH.read_bytes()
         except OSError as exc:
             dlog(f"cannot read userscript at {USERSCRIPT_PATH}: {exc}")
-            self._send_json(404, {"error": f"userscript not readable: {exc}"})
+            page = "Magpie couldn't add the Stash buttons. Reinstall Magpie, then try again.".encode()
+            self.send_response(404)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
             return
         self.send_response(200)
         # Tampermonkey requires this content type to treat the response as a
@@ -575,8 +935,168 @@ class MagpieHandler(BaseHTTPRequestHandler):
             self._handle_stash()
         elif self.path == "/check-dupe":
             self._handle_check_dupe()
+        elif self.path in ("/folders", "/folders/remove", "/folders/default"):
+            self._handle_folders_post(self.path)
+        elif self.path == "/library/pair":
+            self._handle_library_pair()
+        elif self.path in ("/library/rename", "/library/delete", "/library/sync/apply"):
+            self._handle_library_edit(self.path)
+        elif self.path == "/ibroadcast/connect":
+            if self._json_body() is not None:
+                self._send_json(200, CONNECTION.start())
+        elif self.path == "/library/backup":
+            body = self._json_body()
+            if body is not None:
+                if EDITOR is None:
+                    self._send_json(503, user_error(magpie_library.UNAVAILABLE, "none"))
+                else:
+                    try:
+                        EDITOR.back_up(body.get("path") or "")
+                        self._send_json(200, {"started": True})
+                    except magpie_library.EditError as exc:
+                        self._send_json(400, user_error(str(exc), exc.action))
+        elif self.path == "/ibroadcast/disconnect":
+            if self._json_body() is not None:
+                magpie_ibroadcast.forget_token()
+                CONNECTION.reset()
+                dlog("ibroadcast: disconnected from the app")
+                self._send_json(200, CONNECTION.view())
+        elif self.path == "/settings":
+            body = self._json_body()
+            if body is not None:
+                self._send_json(200, save_settings(body))
         else:
             self._send_json(404, {"error": "not found"})
+
+    def _handle_library_edit(self, path):
+        """POST /library/rename {id, name}, /library/delete {ids}, and
+        /library/sync/apply {action, ids}."""
+        body = self._json_body()
+        if body is None:
+            return
+        if EDITOR is None:
+            self._send_json(503, user_error(magpie_library.UNAVAILABLE, "restart"))
+            return
+        try:
+            if path == "/library/rename":
+                result = EDITOR.rename(body.get("id"), body.get("name"))
+            elif path == "/library/delete":
+                ids = body.get("ids")
+                if not isinstance(ids, list) or not ids:
+                    self._send_json(400, {"error": "ids must be a list of song ids"})
+                    return
+                result = {"results": EDITOR.delete(ids)}
+            else:
+                ids = body.get("ids")
+                if not isinstance(ids, list) or not ids:
+                    self._send_json(400, {"error": "ids must be a non-empty list"})
+                    return
+                result = {"results": EDITOR.apply(body.get("action"), ids)}
+        except magpie_library.EditError as exc:
+            self._send_json(400, user_error(str(exc), exc.action))
+            return
+        except magpie_ibroadcast.IBroadcastError as exc:
+            dlog(f"library: {path}: {exc} ({exc.detail})")
+            self._send_json(502, user_error(str(exc), exc.action))
+            return
+        except OSError as exc:
+            dlog(f"library: {path}: {exc}\n{traceback.format_exc()}")
+            self._send_json(500, user_error("Magpie couldn't change that file. It may be open in another "
+                                            "app, or on a drive that isn't connected.", "retry"))
+            return
+        dlog(f"library: {path} {body} -> ok")
+        self._send_json(200, result)
+
+    def _handle_library_get(self):
+        """Every indexed song, with its pairing, and the counts."""
+        if not self._check_auth():
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        if LIBRARY is None:
+            self._send_json(200, {"available": False, "reason": magpie_library.UNAVAILABLE,
+                                  "songs": [], "counts": {}})
+            return
+        self._send_json(200, {"available": True, "scanning": LIBRARY.scanning,
+                              "ibroadcast": CONNECTION.view()["account"],
+                              "counts": LIBRARY.counts(), "songs": LIBRARY.songs(),
+                              "album_aliases": load_config()["album_aliases"],
+                              "sync_counts": EDITOR.last_counts if EDITOR else {}})
+
+    def _handle_library_sync(self):
+        """The Sync view: every difference between the folders and iBroadcast.
+        ?track_numbers=1 also compares track numbers."""
+        if not self._check_auth():
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        if EDITOR is None:
+            self._send_json(503, user_error(magpie_library.UNAVAILABLE, "restart"))
+            return
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        include = (query.get("track_numbers") or ["0"])[0] == "1"
+        try:
+            if LIBRARY.counts()["unpaired"]:
+                library_pair()
+            self._send_json(200, EDITOR.sync_view(include_track_numbers=include))
+        except magpie_ibroadcast.IBroadcastError as exc:
+            dlog(f"library: sync: {exc} ({exc.detail})")
+            self._send_json(502, user_error(str(exc), exc.action))
+
+    def _handle_library_pair(self):
+        """Pair every unpaired song with its iBroadcast track now."""
+        if self._json_body() is None:
+            return
+        if LIBRARY is None:
+            self._send_json(503, user_error(magpie_library.UNAVAILABLE, "restart"))
+            return
+        try:
+            counts = library_pair()
+        except magpie_ibroadcast.IBroadcastError as exc:
+            self._send_json(502, user_error(str(exc), exc.action))
+            return
+        self._send_json(200, {"counts": counts})
+
+    def _json_body(self):
+        """Authenticate and parse a JSON object body. Returns it, or None once
+        an error response is sent."""
+        if not self._check_auth():
+            self._send_json(401, {"error": "unauthorized"})
+            return None
+        content_length = int(self.headers.get("Content-Length", 0))
+        try:
+            body = json.loads(self.rfile.read(content_length).decode("utf-8")) if content_length else None
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            body = None
+        if not isinstance(body, dict):
+            self._send_json(400, {"error": "body must be a JSON object"})
+            return None
+        return body
+
+    def _handle_folders_get(self):
+        if not self._check_auth():
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        self._send_json(200, folders_view(load_config()))
+
+    def _handle_folders_post(self, path):
+        """POST /folders adds a folder, /folders/remove takes one off the list,
+        /folders/default sets the audio or video default. Each answers with
+        the new folder list."""
+        body = self._json_body()
+        if body is None:
+            return
+        if path == "/folders":
+            error = add_library_folder(body.get("path"))
+        elif path == "/folders/remove":
+            error = remove_library_folder(body.get("path"))
+        else:
+            error = set_default_folder(body.get("kind"), body.get("path"))
+        if error:
+            self._send_json(400, error)
+            return
+        dlog(f"folders: {path} {body}")
+        if LIBRARY is not None:
+            Thread(target=library_rescan, name="magpie-library-rescan", daemon=True).start()
+        self._send_json(200, folders_view(load_config()))
 
     def _handle_health(self):
         self._send_json(200, {"ok": True})
@@ -615,6 +1135,11 @@ class MagpieHandler(BaseHTTPRequestHandler):
         is_audio = format == "mp3"
         config = load_config()
         dest_dir = config["audio_dir"] if is_audio else config["video_dir"]
+        if body.get("folder"):
+            dest_dir = stash_folder(body.get("folder"), config)
+            if dest_dir is None:
+                self._send_json(400, user_error(FOLDER_GONE, "pick_folder"))
+                return
 
         found_in = []
 
@@ -662,8 +1187,16 @@ class MagpieHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "missing url"})
             return None
 
-        dlog(f"stash request: url={url} name={name} format={format} playlist={playlist}")
-        job_id = JOBS.create(url, name, format, playlist)
+        folder = None
+        if body.get("folder"):
+            folder = stash_folder(body.get("folder"), load_config())
+            if folder is None:
+                self._send_json(400, user_error(FOLDER_GONE, "pick_folder"))
+                return None
+            folder = str(folder)
+
+        dlog(f"stash request: url={url} name={name} format={format} playlist={playlist} folder={folder}")
+        job_id = JOBS.create(url, name, format, playlist, folder)
         RUNNER.submit(job_id)
         dlog(f"job {job_id}: queued")
         return job_id
@@ -764,24 +1297,22 @@ def run_stash(job, send_progress):
         tools = get_tools(send_progress)
     except (magpie_tools.ToolError, OSError) as exc:
         dlog(f"tools unavailable: {exc}\n{traceback.format_exc()}")
-        send_progress({"type": "done", "ok": False,
-                       "error": f"Magpie could not set up yt-dlp and ffmpeg: {exc}"})
+        send_progress({"type": "done", "ok": False, "error": TOOLS_FAILED, "action": "retry"})
         return
 
     # Config is read per job, so editing CONFIG_PATH takes effect on the next
     # stash with no restart.
     config = load_config()
     dest_dir = config["audio_dir"] if is_audio else config["video_dir"]
+    if job.get("folder"):
+        dest_dir = Path(job["folder"])
     try:
         dest_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        key = "audio_dir" if is_audio else "video_dir"
-        send_progress({
-            "type": "done",
-            "ok": False,
-            "error": f"Cannot use destination folder {dest_dir}: {exc}. "
-                     f"Check \"{key}\" in {CONFIG_PATH}.",
-        })
+        dlog(f"cannot use folder {dest_dir}: {exc}")
+        send_progress({"type": "done", "ok": False, "action": "choose_folder",
+                       "error": f"Magpie can't save into “{folder_label(dest_dir)}”. It may be read-only, "
+                                "or on a drive that isn't connected. Choose another folder in Magpie."})
         return
     if job["playlist"]:
         download_playlist_parallel(url, name, is_audio, dest_dir, tools, send_progress, config)
@@ -792,21 +1323,24 @@ def run_stash(job, send_progress):
         code, produced, tail = run_download(argv, send_progress)
     except OSError as exc:
         dlog(f"could not start yt-dlp: {exc}\n{traceback.format_exc()}")
-        send_progress({"type": "done", "ok": False, "error": f"failed to start yt-dlp: {exc}"})
+        send_progress({"type": "done", "ok": False, "error": START_FAILED, "action": "retry"})
         return
 
     if code != 0:
-        send_progress({"type": "done", "ok": False, "error": describe_failure(code, tail, argv)})
+        log_failure(code, tail, argv)
+        send_progress({"type": "done", "ok": False, "error": YOUTUBE_REFUSED, "action": "retry"})
         return
     for p in produced:
         strip_quarantine(p)
     tag_downloads(produced, config, tools["ffmpeg"], is_audio)
+    track_ids = {}
     suffix, backup_status, backup_detail = run_backup(
-        produced, config["ibroadcast_upload"], is_audio, send_progress)
+        produced, config["ibroadcast_upload"], is_audio, send_progress, track_ids)
+    index_stash(produced, dest_dir, track_ids, backup_status, backup_detail)
     path = str(produced[-1]) if produced else str(dest_dir / f"{name}.{format}")
     send_progress(attach_backup_error(
         {"type": "done", "ok": True, "path": path,
-         "message": f"Saved to {display_path(dest_dir)}{suffix}"},
+         "message": f"Saved to {folder_label(dest_dir)}{suffix}"},
         backup_status, backup_detail))
 
 
@@ -830,7 +1364,7 @@ def playlist_entries(tools, config, url):
         if urllib.parse.urlsplit(video_url).scheme not in ("http", "https"):
             video_url = "https://www.youtube.com/watch?" + urllib.parse.urlencode(
                 {"v": entry.get("id") or video_url})
-        items.append(video_url)
+        items.append((video_url, entry.get("title") or ""))
     return items
 
 
@@ -841,34 +1375,47 @@ def download_playlist_parallel(url, name, is_audio, dest_dir, tools, send_progre
     try:
         items = playlist_entries(tools, config, url)
     except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
-        send_progress({"type": "done", "ok": False, "error": f"failed to extract playlist:\n{exc}"})
+        dlog(f"playlist could not be read: {exc}")
+        send_progress({"type": "done", "ok": False, "action": "retry",
+                       "error": "Magpie couldn't read this playlist. It may be private or deleted."})
         return
 
     total = len(items)
     if total == 0:
-        send_progress({"type": "done", "ok": False, "error": "no items found in playlist"})
+        send_progress({"type": "done", "ok": False, "action": "none",
+                       "error": "This playlist is empty, or it's private."})
         return
 
     dlog(f"playlist: {total} items, downloading 3 at a time")
     send_progress({"type": "progress", "phase": "playlist_item", "current": 0, "total": total})
 
     subfolder = dest_dir / name
-    subfolder.mkdir(parents=True, exist_ok=True)
+    try:
+        subfolder.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        dlog(f"cannot make playlist folder {subfolder}: {exc}")
+        send_progress({"type": "done", "ok": False, "action": "choose_folder",
+                       "error": f"Magpie can't save into “{folder_label(dest_dir)}”. It may be read-only, "
+                                "or on a drive that isn't connected. Choose another folder in Magpie."})
+        return
     template = str(subfolder / "%(title)s.%(ext)s")
 
     lock = Lock()
     completed = [0]
     failed = [0]
+    failed_titles = []
     produced = []
 
-    def dl(video_url):
+    def dl(item):
+        video_url, video_title = item
         argv = download_argv(tools, config, video_url, template, is_audio,
                              extra=("--trim-filenames", str(MAX_NAME)))
         try:
             code, files, tail = run_download(argv, lambda msg: None)
             ok = code == 0
             if not ok:
-                dlog(f"playlist item failed: {video_url}: {describe_failure(code, tail, argv)}")
+                dlog(f"playlist item failed: {video_url}")
+                log_failure(code, tail, argv)
         except OSError as e:
             dlog(f"playlist item error: {video_url}: {e}")
             ok, files = False, []
@@ -878,6 +1425,8 @@ def download_playlist_parallel(url, name, is_audio, dest_dir, tools, send_progre
                 completed[0] += 1
             else:
                 failed[0] += 1
+                if video_title:
+                    failed_titles.append(video_title)
             send_progress({"type": "progress", "phase": "playlist_item",
                            "current": completed[0] + failed[0], "total": total})
 
@@ -888,22 +1437,44 @@ def download_playlist_parallel(url, name, is_audio, dest_dir, tools, send_progre
         strip_quarantine(p)
     tag_downloads(produced, config, tools["ffmpeg"], is_audio)
 
-    dest_label = display_path(subfolder)
-    if failed[0] == 0:
-        msg = f"Stashed {total} tracks to {dest_label}"
-    else:
-        msg = f"Stashed {completed[0]}/{total} to {dest_label} ({failed[0]} failed)"
+    dest_label = f"{folder_label(dest_dir)} › {subfolder.name}"
+    noun = "songs" if is_audio else "videos"
+    if completed[0] == 0:
+        send_progress({"type": "done", "ok": False, "action": "retry",
+                       "error": f"None of the {total} {noun} could be downloaded. "
+                                "YouTube may be refusing them; try again in a few minutes."})
+        return
+    track_ids = {}
     suffix, backup_status, backup_detail = run_backup(
-        produced, config["ibroadcast_upload"], is_audio, send_progress)
-    send_progress(attach_backup_error(
-        {"type": "done", "ok": failed[0] == 0 or completed[0] > 0,
-         "path": str(subfolder), "message": msg + suffix},
-        backup_status, backup_detail))
+        produced, config["ibroadcast_upload"], is_audio, send_progress, track_ids)
+    index_stash(produced, dest_dir, track_ids, backup_status, backup_detail)
+    saved = f"Saved {total} {noun}" if failed[0] == 0 else f"Saved {completed[0]} of {total} {noun}"
+    msg = f"{saved} to {dest_label}{suffix}"
+    if failed[0]:
+        names = ", ".join(f"“{t}”" for t in failed_titles[:5])
+        more = f" and {len(failed_titles) - 5} more" if len(failed_titles) > 5 else ""
+        msg += (f". {failed[0]} couldn't be downloaded: {names}{more}" if names
+                else f". {failed[0]} couldn't be downloaded")
+    done = {"type": "done", "ok": True, "path": str(subfolder), "message": msg}
+    if failed[0]:
+        done["partial"] = True
+    send_progress(attach_backup_error(done, backup_status, backup_detail))
 
 
 # ---------------------------------------------------------------------------
 # Server startup
 # ---------------------------------------------------------------------------
+
+def prepare_tools():
+    """Download any missing tool at startup, so the first stash doesn't wait
+    for it. A failure here is retried by the stash itself."""
+    try:
+        with _TOOLS_LOCK:
+            if magpie_tools.missing():
+                magpie_tools.install(log=dlog)
+    except Exception as exc:
+        dlog(f"tools: could not prepare at startup: {exc}")
+
 
 def write_token():
     """Write the auth token to TOKEN_PATH for external readers."""
@@ -929,7 +1500,7 @@ def main():
     if not config["ibroadcast_upload"]:
         backup_state = "off (ibroadcast_upload is false)"
     elif magpie_ibroadcast.load_token() is None:
-        backup_state = "on, but not authorized yet — run: make ibroadcast-login"
+        backup_state = "on, but not connected to iBroadcast yet"
     else:
         backup_state = "on"
     dlog(f"config: {CONFIG_PATH}")
@@ -953,6 +1524,9 @@ def main():
     JOBS = magpie_jobs.JobStore()
     RUNNER = magpie_jobs.JobRunner(JOBS, run_stash, dlog)
     dlog(f"jobs: {magpie_jobs.DB_PATH}")
+    seed_library_folders(JOBS)
+    start_library()
+    Thread(target=prepare_tools, name="magpie-tools", daemon=True).start()
     resumed = JOBS.requeue_unfinished()
     for job_id in resumed:
         RUNNER.submit(job_id)

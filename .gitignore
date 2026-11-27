@@ -3,3 +3,8 @@ __pycache__/
 *.pyc
 /tmp/
 .claude/
+build/
+desktop/node_modules/
+desktop/dist/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/

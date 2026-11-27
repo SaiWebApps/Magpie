@@ -16,4 +16,10 @@ Verified against the live account on 2026-11-10 (via `fetch_library` in magpie_i
 
 **Why ~139 files differ by MD5:** `magpie_server._handle_stash` runs `tag_downloads` (which renumbers the whole album) and then `run_backup(produced)`, which uploads only the new file. The renumbered siblings are never re-uploaded, so iBroadcast keeps stale track numbers.
 
-Related: [[reference_shell-proxy-localhost]].
+**In-place edits, verified live 2026-11-27** with the token re-authorized for `user.account:read user.upload user.library:read user.library:write` (`magpie_ibroadcast.update_tracks`, `POST api.ibroadcast.com/update_track`, the web editor's request, not in the public API):
+- `{"tracks": [{"file_id": <track id>, "title": "..."}]}` changes the title in place; the same track id, plays and album stay (tested on Dune_WormRide, track 562194413, 2 plays).
+- `{"file_id", "album_id": <existing album>, "album": "<its name>"}` moves a track into an existing album (AC4_Chase → AC, BreakingBad_Black → BreakingBad).
+- `{"file_id", "album": "<name with no album yet>"}` without `album_id` is **accepted and ignored**: the track stays in its album. A rename that needs a brand-new album has no in-place route found yet.
+- `status` mode returns `status.lastmodified`, which changes with every edit; Magpie.app polls it every 5 minutes.
+
+Related: [[reference_shell-proxy-localhost]], [[project_desktop-app-plan]].
