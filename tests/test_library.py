@@ -101,6 +101,104 @@ class SongIndexTests(unittest.TestCase):
         self.assertEqual(counts["paired"], 3)
         self.assertEqual(len({s["ib_track_id"] for s in songs.values()}), 3)
 
+    def test_videos_are_listed_but_never_paired(self):
+        shutil.copy(FIXTURE, self.music / "Clip.mp4")
+        self.index.scan([self.music])
+        library = {"tracks": {"map": {"title": 0, "size": 1, "trashed": 2},
+                              "301": ["Clip", (self.music / "Clip.mp4").stat().st_size, False]}}
+        counts = self.index.pair(library, {md5(self.music / "Clip.mp4")})
+        clip = self.by_name()["Clip"]
+        self.assertEqual((clip["kind"], clip["pair_state"]), ("video", "unpaired"))
+        self.assertEqual((counts["videos"], counts["songs"], counts["unpaired"]), (1, 3, 3))
+
+    def test_loose_title_match_pairs_only_a_unique_candidate(self):
+        self.index.scan([self.music])
+        library = {"tracks": {"map": {"title": 0, "size": 1, "trashed": 2},
+                              "401": ["one", 1, False],            # A_One, without case or prefix
+                              "402": ["Two", 2, False],            # B_Two has two candidates:
+                              "403": ["x_two", 3, False]}}         # neither is paired
+        self.index.pair(library, set())
+        songs = self.by_name()
+        self.assertEqual(songs["A_One"]["ib_track_id"], 401)
+        self.assertEqual(songs["B_Two"]["pair_state"], "unpaired")
+
+    def test_song_reports_artist_and_length(self):
+        from mediafile import MediaFile
+        tagged = MediaFile(str(self.music / "C.mp3"))
+        tagged.artist = "Somebody"
+        tagged.save()
+        self.index.scan([self.music])
+        c = self.by_name()["C"]
+        self.assertEqual((c["artist"], c["kind"]), ("Somebody", "audio"))
+        self.assertGreater(c["length"], 0)
+
+    def test_waveforms_are_read_once_and_again_when_the_file_changes(self):
+        shutil.copy(FIXTURE, self.music / "Clip.mp4")
+        self.index.scan([self.music])
+        read = []
+
+        def fake_read(path, ffmpeg, bars=magpie_library.WAVE_BARS):
+            read.append(Path(path).name)
+            return [50] * bars
+
+        saved = magpie_library.read_waveform
+        magpie_library.read_waveform = fake_read
+        try:
+            worker = magpie_library.WaveformWorker(self.index, lambda: "ffmpeg")
+            self.assertEqual(worker.pending(), 3)            # the video has none
+            self.assertEqual(worker.run_once(), 3)
+            self.assertEqual(sorted(read), ["A_One.mp3", "B_Two.mp3", "C.mp3"])
+            waves = self.index.waveforms()
+            self.assertEqual(len(waves), 3)
+            self.assertEqual(waves[self.by_name()["C"]["id"]], ",".join(["50"] * magpie_library.WAVE_BARS))
+            self.assertEqual((worker.pending(), worker.run_once()), (0, 0))
+            item = self.index.find(self.music / "C.mp3")
+            item["md5"] = "changed"
+            item.store()
+            self.assertNotIn(item.id, self.index.waveforms())
+            self.assertEqual(worker.run_once(), 1)
+        finally:
+            magpie_library.read_waveform = saved
+
+    def test_an_unreadable_file_is_skipped_until_it_changes(self):
+        self.index.scan([self.music])
+
+        def broken(path, ffmpeg, bars=magpie_library.WAVE_BARS):
+            raise OSError("not audio")
+
+        saved = magpie_library.read_waveform
+        magpie_library.read_waveform = broken
+        try:
+            worker = magpie_library.WaveformWorker(self.index, lambda: "ffmpeg")
+            self.assertEqual((worker.run_once(), worker.pending()), (0, 0))
+        finally:
+            magpie_library.read_waveform = saved
+
+    def test_no_ffmpeg_yet_reads_nothing(self):
+        self.index.scan([self.music])
+        worker = magpie_library.WaveformWorker(self.index, lambda: None)
+        self.assertEqual((worker.run_once(), worker.pending()), (0, 3))
+
+
+class PeaksTests(unittest.TestCase):
+
+    def test_loudest_of_each_stretch_on_a_0_to_100_scale(self):
+        samples = [0, 10, -20, 5, 40, -40, 0, 1]
+        self.assertEqual(magpie_library.peaks(samples, 4), [25, 50, 100, 2])
+
+    def test_silence_and_nothing_are_all_zero(self):
+        self.assertEqual(magpie_library.peaks([0] * 100, 5), [0] * 5)
+        self.assertEqual(magpie_library.peaks([], 3), [0, 0, 0])
+
+    def test_fewer_samples_than_bars(self):
+        self.assertEqual(len(magpie_library.peaks([5, -10], 6)), 6)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs an ffmpeg on PATH")
+    def test_real_file_reads_into_the_bar_count(self):
+        bars = magpie_library.read_waveform(FIXTURE, shutil.which("ffmpeg"))
+        self.assertEqual(len(bars), magpie_library.WAVE_BARS)
+        self.assertTrue(all(0 <= b <= 100 for b in bars))
+
 
 @unittest.skipUnless(magpie_library.AVAILABLE, magpie_library.MISSING_REASON)
 class LibraryServerTests(ServerTestCase):
@@ -132,16 +230,13 @@ class LibraryServerTests(ServerTestCase):
 
 class FakeIBroadcast:
     """iBroadcast for the editor tests: a library held in memory, and every
-    write request recorded. update_track, trash and empty_trash behave as the
-    web editor's requests do."""
-
-    IBroadcastError = magpie_library_ib = None
+    write request recorded."""
 
     def __init__(self):
         import magpie_ibroadcast
         self.IBroadcastError = magpie_ibroadcast.IBroadcastError
         self.decode_table = magpie_ibroadcast.decode_table
-        self.tracks, self.albums, self.md5s, self.calls = {}, {}, set(), []
+        self.tracks, self.albums, self.artists, self.md5s, self.calls = {}, {}, {}, set(), []
         self.fail_delete = False
 
     def album(self, name):
@@ -152,8 +247,17 @@ class FakeIBroadcast:
         self.albums[aid] = {"name": name, "trashed": False}
         return aid
 
-    def track(self, tid, title, album, size, track=0, plays=3):
+    def artist(self, name):
+        for aid, row in self.artists.items():
+            if row["name"] == name:
+                return aid
+        aid = 800 + len(self.artists)
+        self.artists[aid] = {"name": name, "trashed": False}
+        return aid
+
+    def track(self, tid, title, album, size, track=0, plays=3, artist=None):
         self.tracks[tid] = {"title": title, "album_id": self.album(album) if album else 0,
+                            "artist_id": self.artist(artist) if artist else 0,
                             "size": size, "track": track, "plays": plays, "trashed": False}
 
     def usable_token(self, log=None):
@@ -167,8 +271,9 @@ class FakeIBroadcast:
             out = {"map": {f: i for i, f in enumerate(fields)}}
             out.update({str(k): [v[f] for f in fields] for k, v in rows.items()})
             return out
-        return {"tracks": table(self.tracks, ("title", "album_id", "size", "track", "plays", "trashed")),
-                "albums": table(self.albums, ("name", "trashed"))}
+        return {"tracks": table(self.tracks, ("title", "album_id", "artist_id", "size", "track", "plays", "trashed")),
+                "albums": table(self.albums, ("name", "trashed")),
+                "artists": table(self.artists, ("name", "trashed"))}
 
     def library_md5s(self, token):
         return set(self.md5s)
@@ -179,10 +284,22 @@ class FakeIBroadcast:
             track = self.tracks[row["file_id"]]
             if "title" in row:
                 track["title"] = row["title"]
-            if "album_id" in row:
+            if "album_id" in row:      # as in iBroadcast: a name alone is ignored
                 track["album_id"] = row["album_id"]
-            elif "album" in row:
-                track["album_id"] = self.album(row["album"])
+            if "artist_id" in row:      # as in iBroadcast: a name alone is ignored
+                track["artist_id"] = row["artist_id"]
+
+    def create_artist(self, name, token):
+        self.calls.append(("create_artist", name))
+        aid = 800 + len(self.artists)
+        self.artists[aid] = {"name": name, "trashed": False}
+        return aid
+
+    def create_album(self, name, artist_id, token):
+        self.calls.append(("create_album", name))
+        aid = 900 + len(self.albums)
+        self.albums[aid] = {"name": name, "trashed": False}
+        return aid
 
     def delete_tracks(self, ids, token):
         self.calls.append(("delete", list(ids)))
@@ -193,6 +310,11 @@ class FakeIBroadcast:
 
     def library_lastmodified(self, token):
         return str(len(self.calls))
+
+    def download_track(self, tid, file_path, dest, token):
+        self.calls.append(("download", tid))
+        shutil.copy(FIXTURE, dest)
+        return dest
 
 
 class FakeTags:
@@ -229,7 +351,8 @@ class EditorTests(unittest.TestCase):
         self.index = magpie_library.SongIndex(self.tmp / "db" / "library.db")
         aliases = {"AC": "AC", "AC4": "AC"}
         self.editor = magpie_library.LibraryEditor(
-            self.index, self.ib, FakeTags, lambda: (magpie_server.sanitize, aliases, "ffmpeg"))
+            self.index, self.ib, FakeTags, lambda: (magpie_server.sanitize, aliases, "ffmpeg"),
+            audio_dir=lambda: self.music)
 
     def tearDown(self):
         import send2trash
@@ -287,6 +410,37 @@ class EditorTests(unittest.TestCase):
         self.assertTrue(a.exists())
         self.assertEqual(self.ib.calls, [])
 
+    def test_move_keeps_the_song_its_details_and_its_track(self):
+        path = self.song_file("Dune_WormRide", album="Dune")
+        self.ib.track(501, "Dune_WormRide", "Dune", path.stat().st_size)
+        item = self.paired(path, 501)
+        before = md5(path)
+        sub = self.music / "Soundtracks"
+        sub.mkdir()
+        result = self.editor.move(item.id, sub, self.music)
+        moved = sub / "Dune_WormRide.mp3"
+        self.assertFalse(path.exists())
+        self.assertEqual(md5(moved), before)
+        self.assertEqual(result["previous_folder"], str(self.music))
+        song = self.index.song(self.index.get(item.id))
+        self.assertEqual((song["path"], song["folder"], song["ib_track_id"]), (str(moved), str(self.music), 501))
+        self.assertEqual(self.ib.calls, [])               # iBroadcast has nothing to change
+        self.assertEqual(self.index.scan([self.music])["songs"], 1)
+        self.editor.move(item.id, self.music, self.music)  # undo is a move back
+        self.assertTrue(path.exists())
+
+    def test_move_onto_an_existing_name_changes_nothing(self):
+        path = self.song_file("Same_Name")
+        other = self.tmp / "other"
+        other.mkdir()
+        shutil.copy(FIXTURE, other / "Same_Name.mp3")
+        item = self.paired(path, 502)
+        with self.assertRaises(magpie_library.EditError) as caught:
+            self.editor.move(item.id, other, other)
+        self.assertEqual(caught.exception.action, "none")
+        self.assertTrue(path.exists())
+        self.assertEqual(self.index.song(self.index.get(item.id))["path"], str(path))
+
     def test_delete_trashes_the_file_and_the_track(self):
         path = self.song_file("AC3_Farewell", album="AC")
         self.ib.track(401, "AC3_Farewell", "AC", path.stat().st_size)
@@ -311,6 +465,85 @@ class EditorTests(unittest.TestCase):
         self.ib.fail_delete = False
         self.assertTrue(self.editor.delete([item.id])[item.id]["deleted"])
         self.assertNotIn(402, self.ib.tracks)
+
+    def test_download_saves_names_and_pairs_the_track(self):
+        self.ib.track(701, "Remote_Song", "Remote", 5555)
+        result = self.editor.apply("download", [701])
+        self.assertEqual(result, {701: {"ok": True}})
+        path = self.music / "Remote_Song.mp3"
+        self.assertTrue(path.is_file())
+        self.assertEqual(self.tags(path), ("Remote_Song", "Remote"))
+        song = self.index.song(self.index.find(path))
+        self.assertEqual((song["ib_track_id"], song["pair_state"], song["ib_state"]), (701, "paired", "synced"))
+        self.assertEqual(self.editor.sync_view()["counts"]["only_in_ibroadcast"], 0)
+        again = self.editor.apply("download", [701])[701]
+        self.assertFalse(again["ok"])
+        self.assertEqual(self.ib.calls.count(("download", 701)), 1)
+
+    def test_artist_is_written_to_the_file_and_moved_in_ibroadcast(self):
+        path = self.song_file("Jazz_Blue")
+        self.ib.track(801, "Jazz_Blue", "Jazz", path.stat().st_size, artist="Someone", plays=5)
+        self.ib.artist("Miles Davis")
+        item = self.paired(path, 801)
+        result = self.editor.set_artist(item.id, "Miles Davis")
+        from mediafile import MediaFile
+        self.assertEqual(MediaFile(str(path)).artist, "Miles Davis")
+        self.assertEqual(result["previous_artist"], "")
+        self.assertEqual(result["song"]["artist"], "Miles Davis")
+        self.assertEqual(result["song"]["ib_state"], "synced")
+        track = self.ib.tracks[801]
+        self.assertEqual((self.ib.artists[track["artist_id"]]["name"], track["plays"]), ("Miles Davis", 5))
+
+    def test_new_artist_is_created_in_ibroadcast(self):
+        path = self.song_file("Jazz_Green")
+        self.ib.track(802, "Jazz_Green", "Jazz", path.stat().st_size, artist="Someone", plays=4)
+        item = self.paired(path, 802)
+        song = self.editor.set_artist(item.id, "Nobody Yet")["song"]
+        self.assertEqual((song["artist"], song["ib_state"]), ("Nobody Yet", "synced"))
+        self.assertEqual(self.ib.calls[0], ("create_artist", "Nobody Yet"))
+        track = self.ib.tracks[802]
+        self.assertEqual((self.ib.artists[track["artist_id"]]["name"], track["plays"]), ("Nobody Yet", 4))
+
+    def test_new_album_is_created_in_ibroadcast(self):
+        path = self.song_file("Old_Song", album="Old")
+        self.ib.track(803, "Old_Song", "Old", path.stat().st_size, plays=6)
+        item = self.paired(path, 803)
+        self.editor.rename(item.id, "Brand New_Song")
+        self.assertIn(("create_album", "Brand New"), self.ib.calls)
+        track = self.ib.tracks[803]
+        self.assertEqual((track["title"], self.ib.albums[track["album_id"]]["name"], track["plays"]),
+                         ("Brand New_Song", "Brand New", 6))
+        song = self.index.song(self.index.get(item.id))
+        self.assertEqual(song["ib_state"], "synced")
+
+    def test_editing_a_song_not_in_ibroadcast_backs_it_up(self):
+        path = self.song_file("Local_Only")
+        self.index.scan([self.music])
+        item = self.index.find(path)
+        started = []
+        self.editor._upload_ids = lambda ids: started.append(ids)
+        song = self.editor.set_artist(item.id, "Me")["song"]
+        self.assertEqual(song["ib_state"], "uploading")
+        for _ in range(50):
+            if started:
+                break
+            import time; time.sleep(0.02)
+        self.assertEqual(started, [[item.id]])
+
+    def test_renaming_a_video_leaves_its_contents_alone(self):
+        clip = self.music / "Clip.mp4"
+        shutil.copy(FIXTURE, clip)
+        before = md5(clip)
+        self.index.scan([self.music])
+        item = self.index.find(clip)
+        saved = FakeTags.set_tags
+        FakeTags.set_tags = staticmethod(lambda *a: self.fail("a video must not be retagged"))
+        try:
+            self.editor.rename(item.id, "Clip Renamed")
+        finally:
+            FakeTags.set_tags = saved
+        self.assertEqual(md5(self.music / "Clip Renamed.mp4"), before)
+        self.assertNotIn("Clip Renamed", [e["name"] for e in self.editor.sync_view()["groups"]["not_in_ibroadcast"]])
 
     def test_sync_view_groups_and_actions(self):
         same = self.song_file("Dune_WormRide", album="Dune")

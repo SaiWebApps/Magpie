@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""The song index behind the library app.
+"""The song index.
 
-Every audio file in the library folders is one song in a beets library
-database, added where it is: no autotagging, copying, moving or tag writes.
+Every audio and video file in the library folders is one entry in a beets
+library database, added where it is: no autotagging, copying, moving or tag
+writes. Videos are listed but never paired with iBroadcast, which holds music.
 Each song carries Magpie's own fields next to what beets reads from the file:
 
     magpie_folder  the library folder the file is in
@@ -10,28 +11,59 @@ Each song carries Magpie's own fields next to what beets reads from the file:
     ib_track_id    the iBroadcast track the file is paired with, 0 if none
     pair_state     "paired" or "unpaired"
     missing        1 when the file is no longer on disk, else 0
+    waveform       the song's loudness in WAVE_BARS bars ("12,40,…", 0–100)
+    waveform_md5   the md5 the waveform was read from; another md5 means read it again
 
 Pairing joins each file to its iBroadcast track once, by checksum first, then
-title and exact size, then title alone, each track paired to one file at
-most. After that the track id is the identity, so a renamed or retagged file
+title and exact size, then title alone, then a looser title match that must
+be the only candidate on both sides, each track paired to one file at most.
+After that the track id is the identity, so a renamed or retagged file
 stays paired.
 
 beets, watchdog and send2trash are optional: without them the server runs
 without the song index and reports the library as unavailable.
 """
 
+import array
 import hashlib
 import os
+import shutil
+import subprocess
+import sys
 import threading
 from pathlib import Path
 
 import magpie_paths
 
 AUDIO_SUFFIXES = {".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus", ".wma", ".aiff"}
+VIDEO_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".m4v"}
+MEDIA_SUFFIXES = AUDIO_SUFFIXES | VIDEO_SUFFIXES
 
-# magpie_tags writes "<name>.tagging<ext>" or "<name>.retagging<ext>" next to
-# a file while it rewrites the tags, then moves it over the original.
-TAGGING_SUFFIXES = {".tagging", ".retagging"}
+# How far apart, in seconds, a file's length and an iBroadcast track's may be
+# for the loose title match to pair them.
+LENGTH_SLACK = 2
+
+# magpie_tags writes "<name>.retagging<ext>" next to a file while it rewrites
+# the tags, then moves it over the original.
+TAGGING_SUFFIXES = {".retagging"}
+
+# Apple's own library packages (Music, TV, Photos) inside the library folders,
+# and the folders the Music and TV apps keep them and their media in. Opening
+# one makes macOS ask for Apple Music or Photos access, and none holds files
+# Magpie saved, so the scan and the folder watcher stay out of them.
+APPLE_LIBRARY_SUFFIXES = {".musiclibrary", ".tvlibrary", ".photoslibrary"}
+APPLE_MEDIA_FOLDERS = {Path.home() / "Music" / "Music", Path.home() / "Movies" / "TV"}
+
+
+def is_apple_library(path):
+    path = Path(path)
+    return path.suffix.lower() in APPLE_LIBRARY_SUFFIXES or path in APPLE_MEDIA_FOLDERS
+
+
+def in_apple_library(path):
+    path = Path(path)
+    return any(is_apple_library(p) for p in (path, *path.parents))
+
 
 # The index and beets' own files (its config folder and the backups it makes
 # when it creates a database) share one folder of their own.
@@ -56,6 +88,12 @@ except ImportError as exc:  # pragma: no cover - depends on the environment
 # the log).
 UNAVAILABLE = "Magpie's song list couldn't start. Saving from YouTube still works."
 
+# A song's waveform: its loudest moment in each of WAVE_BARS equal stretches,
+# read from the audio decoded to mono at WAVE_RATE samples a second, which is
+# enough for the shape and reads a song in a fraction of a second.
+WAVE_BARS = 72
+WAVE_RATE = 2000
+
 
 def file_md5(path):
     digest = hashlib.md5()
@@ -65,21 +103,35 @@ def file_md5(path):
     return digest.hexdigest()
 
 
-def audio_files(folder):
-    """Audio files under folder, playlist subfolders included, skipping hidden
-    files and folders."""
+def is_video(path):
+    return Path(path).suffix.lower() in VIDEO_SUFFIXES
+
+
+def fingerprint(path):
+    """What recognizes a file after a move: its MD5 for audio, which pairing
+    with iBroadcast also uses, and its byte count for video, which is never
+    paired and can be too large to read through on every scan."""
+    path = Path(path)
+    return f"video:{path.stat().st_size}" if is_video(path) else file_md5(path)
+
+
+def media_files(folder):
     folder = Path(folder)
     if not folder.is_dir():
         return []
     found = []
-    for path in folder.rglob("*"):
-        if path.suffix.lower() not in AUDIO_SUFFIXES or not path.is_file():
-            continue
-        if len(path.suffixes) >= 2 and path.suffixes[-2] in TAGGING_SUFFIXES:
-            continue
-        if any(part.startswith(".") for part in path.relative_to(folder).parts):
-            continue
-        found.append(path)
+    for root, dirs, files in os.walk(folder):
+        # Pruned before descending, so a skipped folder is never opened.
+        dirs[:] = [d for d in dirs if not d.startswith(".")
+                   and not is_apple_library(Path(root) / d)]
+        for name in files:
+            path = Path(root) / name
+            if name.startswith(".") or path.suffix.lower() not in MEDIA_SUFFIXES:
+                continue
+            if len(path.suffixes) >= 2 and path.suffixes[-2] in TAGGING_SUFFIXES:
+                continue
+            if path.is_file():
+                found.append(path)
     return sorted(found)
 
 
@@ -88,6 +140,59 @@ def _int(value):
         return int(value or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def _float(value):
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def loose_titles(text):
+    """The forms of a title the loose match compares: the whole title and the
+    part after the first underscore (the album prefix), each without case or
+    repeated spaces."""
+    whole = " ".join(str(text or "").split()).casefold()
+    forms = {whole} if whole else set()
+    if "_" in whole:
+        rest = whole.split("_", 1)[1].strip()
+        if rest:
+            forms.add(rest)
+    return forms
+
+
+def peaks(samples, bars=WAVE_BARS):
+    """The loudest sample in each of `bars` equal stretches of samples, as
+    0–100 of the loudest of all. Silence is all zeros."""
+    count = len(samples)
+    if not count:
+        return [0] * bars
+    loudest = []
+    for bar in range(bars):
+        start = bar * count // bars
+        chunk = samples[start:max((bar + 1) * count // bars, start + 1)]
+        loudest.append(max(max(chunk), -min(chunk)) if chunk else 0)
+    top = max(loudest)
+    return [round(value * 100 / top) if top else 0 for value in loudest]
+
+
+def read_waveform(path, ffmpeg, bars=WAVE_BARS):
+    """Raises OSError when ffmpeg can't read it."""
+    argv = [str(ffmpeg), "-v", "error", "-nostdin", "-i", str(path), "-vn",
+            "-ac", "1", "-ar", str(WAVE_RATE), "-f", "s16le", "-"]
+    extra = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    try:
+        proc = subprocess.run(argv, capture_output=True, timeout=120, **extra)
+    except subprocess.SubprocessError as exc:
+        raise OSError(f"ffmpeg did not finish reading {path}: {exc}") from exc
+    if proc.returncode != 0:
+        raise OSError(proc.stderr.decode("utf-8", "replace")[-300:] or f"ffmpeg exit {proc.returncode}")
+    samples = array.array("h")
+    samples.frombytes(proc.stdout[:len(proc.stdout) // 2 * 2])
+    if sys.byteorder == "big":
+        samples.byteswap()
+    return peaks(samples, bars)
 
 
 def decode_tracks(library):
@@ -121,6 +226,14 @@ class SongIndex:
         self.log = log
         self.lock = threading.RLock()
         self.scanning = False
+        self.on_change = None    # called after a scan or new files, outside the lock
+
+    def _changed(self):
+        if self.on_change is not None:
+            try:
+                self.on_change()
+            except Exception as exc:  # a listener must never break indexing
+                self.log(f"library: change listener failed: {exc}")
 
     # ---- reading ----
 
@@ -143,6 +256,9 @@ class SongIndex:
             "title": item.title or path.stem,
             "album": item.album or "",
             "folder": item.get("magpie_folder", ""),
+            "kind": "video" if is_video(path) else "audio",
+            "artist": item.artist or "",
+            "length": round(_float(item.length), 1),
             "size": _int(item.get("size")),
             "ib_track_id": _int(item.get("ib_track_id")),
             "pair_state": item.get("pair_state", "unpaired"),
@@ -158,17 +274,44 @@ class SongIndex:
 
     def counts(self):
         songs = self.songs()
+        audio = [s for s in songs if s["kind"] == "audio"]
         return {
-            "songs": len(songs),
-            "paired": sum(1 for s in songs if s["pair_state"] == "paired"),
-            "unpaired": sum(1 for s in songs if s["pair_state"] != "paired" and not s["missing"]),
+            "songs": len(audio),
+            "videos": len(songs) - len(audio),
+            "paired": sum(1 for s in audio if s["pair_state"] == "paired"),
+            "unpaired": sum(1 for s in audio if s["pair_state"] != "paired" and not s["missing"]),
             "missing": sum(1 for s in songs if s["missing"]),
         }
+
+    def waveforms(self):
+        """{song id: "12,40,…"} for every song whose waveform matches its file."""
+        with self.lock:
+            return {item.id: item.get("waveform") for item in self._items()
+                    if item.get("waveform") and item.get("waveform_md5") == item.get("md5")}
+
+    def needs_waveform(self):
+        """(id, path, md5) of every song on disk whose waveform is missing or
+        was read from an older version of the file. Videos have none."""
+        with self.lock:
+            return [(item.id, item.filepath, item.get("md5")) for item in self._items()
+                    if not is_video(item.filepath) and not _int(item.get("missing"))
+                    and item.get("waveform_md5") != item.get("md5")]
+
+    def store_waveform(self, song_id, md5, bars):
+        """Keep a waveform on its song, unless the file changed while it was read."""
+        with self.lock:
+            item = self.get(song_id)
+            if item is None or item.get("md5") != md5:
+                return False
+            item["waveform"] = ",".join(str(int(b)) for b in bars)
+            item["waveform_md5"] = md5
+            item.store()
+            return True
 
     # ---- indexing ----
 
     def _add(self, path, folder):
-        """Index one file where it is. beets only reads its tags; a file whose
+        """beets only reads its tags; a file whose
         tags cannot be read is still listed, by its file name."""
         try:
             item = Item.from_path(str(path))
@@ -177,7 +320,7 @@ class SongIndex:
             item = Item(album_id=None, title=path.stem)
             item.path = str(path)
         item["magpie_folder"] = str(folder)
-        item["md5"] = file_md5(path)
+        item["md5"] = fingerprint(path)
         item["size"] = path.stat().st_size
         item["ib_track_id"] = 0
         item["pair_state"] = "unpaired"
@@ -206,7 +349,7 @@ class SongIndex:
                 by_path = {item.filepath: item for item in items}
                 on_disk = {}
                 for folder in folders:
-                    for path in audio_files(folder):
+                    for path in media_files(folder):
                         on_disk.setdefault(path, Path(folder))
                 gone = [i for p, i in by_path.items() if p not in on_disk]
                 added = moved = missing = 0
@@ -220,7 +363,7 @@ class SongIndex:
                             item["missing"] = 0
                             item.store()
                         continue
-                    digest = file_md5(path)
+                    digest = fingerprint(path)
                     twins = gone_by_md5.get(digest) or []
                     if twins:
                         twin = twins.pop(0)
@@ -243,22 +386,22 @@ class SongIndex:
             finally:
                 self.scanning = False
         self.log(f"library scan: {stats}")
+        self._changed()
         return stats
 
     def add_files(self, paths, folder, track_ids=None):
-        """Index files a stash just saved, and store any track ids the
-        iBroadcast backup confirmed ({path: track id})."""
+        """track_ids: {path: track id} the iBroadcast backup confirmed."""
         track_ids = track_ids or {}
         with self.lock:
             known = {item.filepath: item for item in self._items()}
             for path in map(Path, paths):
-                if path.suffix.lower() not in AUDIO_SUFFIXES or not path.is_file():
+                if path.suffix.lower() not in MEDIA_SUFFIXES or not path.is_file():
                     continue
                 item = known.get(path)
                 if item is None:
                     item = self._add(path, folder)
                 else:
-                    item["md5"] = file_md5(path)
+                    item["md5"] = fingerprint(path)
                     item["size"] = path.stat().st_size
                     item["missing"] = 0
                 tid = track_ids.get(str(path)) or track_ids.get(path)
@@ -266,17 +409,16 @@ class SongIndex:
                     item["ib_track_id"] = int(tid)
                     item["pair_state"] = "paired"
                 item.store()
+        self._changed()
 
     # ---- pairing ----
 
     def pair(self, library, md5s):
-        """Pair every unpaired song with an iBroadcast track.
-
-        library is iBroadcast's library response, md5s its checksum set. A
+        """library is iBroadcast's library response, md5s its checksum set. A
         track already paired with a song is never given to a second one."""
         tracks = decode_tracks(library)
         with self.lock:
-            items = [i for i in self._items() if not _int(i.get("missing"))]
+            items = [i for i in self._items() if not _int(i.get("missing")) and not is_video(i.filepath)]
             claimed = {_int(i.get("ib_track_id")) for i in items if i.get("pair_state") == "paired"}
             claimed.discard(0)
             by_title, by_size = {}, {}
@@ -307,13 +449,49 @@ class SongIndex:
                         self._set_pair(item, tid)
                         continue
                 rest.append(item)
+            loose = []
             for item in rest:
                 tid = claim([t for n in self._names(item) for t in by_title.get(n, [])])
                 if tid:
                     self._set_pair(item, tid)
+                else:
+                    loose.append(item)
+            self._pair_loosely(loose, tracks, claimed)
         counts = self.counts()
         self.log(f"library pairing: {counts}")
         return counts
+
+    def _pair_loosely(self, items, tracks, claimed):
+        """Pair what the exact passes left, by title without case, extra spaces
+        or the album prefix, when the lengths agree. A pair is made only when
+        the file has exactly one such track and the track exactly one such
+        file, so a guess never joins the wrong two."""
+        open_tracks = {tid: row for tid, row in tracks.items() if tid not in claimed}
+
+        def close(item, row):
+            mine, theirs = _float(item.length), _float(row.get("length"))
+            return not mine or not theirs or abs(mine - theirs) <= LENGTH_SLACK
+
+        def forms(item):
+            return set().union(*(loose_titles(n) for n in self._names(item)))
+
+        candidates = {}
+        for item in items:
+            mine = forms(item)
+            candidates[item.id] = {tid for tid, row in open_tracks.items()
+                                   if mine & loose_titles(row.get("title")) and close(item, row)}
+        suitors = {}
+        for item_id, tids in candidates.items():
+            for tid in tids:
+                suitors.setdefault(tid, set()).add(item_id)
+        for item in items:
+            tids = candidates[item.id]
+            if len(tids) == 1:
+                tid = next(iter(tids))
+                if suitors[tid] == {item.id}:
+                    claimed.add(tid)
+                    self._set_pair(item, tid)
+                    self.log(f"library: paired {item.filepath.stem} with “{open_tracks[tid].get('title')}” by a loose title match")
 
     @staticmethod
     def _names(item):
@@ -358,8 +536,12 @@ class FolderWatcher:
 
         class Handler(FileSystemEventHandler):
             def on_any_event(self, event):
-                if not event.is_directory:
-                    watcher.poke()
+                if event.is_directory:
+                    return
+                paths = [event.src_path, getattr(event, "dest_path", "")]
+                if all(not p or in_apple_library(p) for p in paths):
+                    return     # Apple Music or TV updating its own library
+                watcher.poke()
 
         self.handler = Handler()
         self.observer = Observer()
@@ -367,7 +549,6 @@ class FolderWatcher:
         self.watched = {}
 
     def refresh(self):
-        """Watch exactly the folders on the list that exist."""
         wanted = {str(f) for f in self.folders_fn() if Path(f).is_dir()}
         for path in list(self.watched):
             if path not in wanted:
@@ -394,6 +575,60 @@ class FolderWatcher:
             self.log(f"library rescan failed: {exc}")
 
 
+class WaveformWorker:
+    """Read every song's waveform in the background, one file at a time, and
+    keep it on the song until the file changes.
+
+    ffmpeg_fn returns the ffmpeg to read with, or None while it isn't
+    installed yet. A file ffmpeg can't read is skipped until it changes."""
+
+    RECHECK = 60.0
+
+    def __init__(self, index, ffmpeg_fn, log=lambda m: None):
+        self.index, self.ffmpeg_fn, self.log = index, ffmpeg_fn, log
+        self.wake = threading.Event()
+        self.unreadable = set()      # (song id, md5)
+
+    def start(self):
+        threading.Thread(target=self._run, name="magpie-waveforms", daemon=True).start()
+        self.poke()
+
+    def poke(self):
+        self.wake.set()
+
+    def pending(self):
+        return sum(1 for song_id, _, md5 in self.index.needs_waveform() if (song_id, md5) not in self.unreadable)
+
+    def run_once(self):
+        ffmpeg = self.ffmpeg_fn()
+        if not ffmpeg:
+            return 0
+        done = 0
+        for song_id, path, md5 in self.index.needs_waveform():
+            if (song_id, md5) in self.unreadable:
+                continue
+            try:
+                bars = read_waveform(path, ffmpeg)
+            except OSError as exc:
+                self.unreadable.add((song_id, md5))
+                self.log(f"library: no waveform for {Path(path).name}: {exc}")
+                continue
+            if self.index.store_waveform(song_id, md5, bars):
+                done += 1
+        if done:
+            self.log(f"library: read {done} waveform(s)")
+        return done
+
+    def _run(self):
+        while True:
+            self.wake.wait(self.RECHECK)
+            self.wake.clear()
+            try:
+                self.run_once()
+            except Exception as exc:  # waveforms are decoration; never stop trying
+                self.log(f"library: reading waveforms failed: {exc}")
+
+
 # ---------------------------------------------------------------------------
 # Editing: rename and delete in both places, and the Sync view
 # ---------------------------------------------------------------------------
@@ -417,10 +652,13 @@ class LibraryEditor:
     ("synced", "unverified", "failed") with ib_message saying why.
 
     ib is the magpie_ibroadcast module; tags the magpie_tags module; settings()
-    returns (sanitize, aliases, ffmpeg path)."""
+    returns (sanitize, aliases, ffmpeg path); audio_dir() the folder songs
+    downloaded from iBroadcast go to."""
 
-    def __init__(self, index, ib, tags, settings, log=lambda m: None):
+    def __init__(self, index, ib, tags, settings, log=lambda m: None, audio_dir=None, backup_on=lambda: True):
         self.index, self.ib, self.tags, self.settings, self.log = index, ib, tags, settings, log
+        self.audio_dir = audio_dir
+        self.backup_on = backup_on      # whether new songs are backed up to iBroadcast
         self.lastmodified = ""
         self.last_counts = {}
 
@@ -445,6 +683,10 @@ class LibraryEditor:
     def _album_name(row, albums):
         return ((albums.get(_int(row.get("album_id"))) or {}).get("name") or "").strip()
 
+    @staticmethod
+    def _artist_name(row, artists):
+        return ((artists.get(_int(row.get("artist_id"))) or {}).get("name") or "").strip()
+
     def _expected(self, stem):
         """The title and album a file name means: the whole name, and the
         part before the first underscore through the alias table."""
@@ -459,8 +701,7 @@ class LibraryEditor:
         return item
 
     def _retag(self, item, title, album):
-        """Write the title, and the album when the name has one, into the
-        file, and refresh the entry. A name with no album part leaves the
+        """A name with no album part leaves the
         file's own album tag as it is."""
         _, _, ffmpeg = self.settings()
         path = item.filepath
@@ -514,8 +755,10 @@ class LibraryEditor:
             if (tracks[tid].get("title") or "").strip() != title:
                 row["title"] = title
             if album and self._album_name(tracks[tid], albums) != album:
-                if album in album_ids:
-                    row["album_id"] = album_ids[album]
+                if album not in album_ids:
+                    album_ids[album] = self.ib.create_album(album, _int(tracks[tid].get("artist_id")), token)
+                    self.log(f"library: created the iBroadcast album {album!r}")
+                row["album_id"] = album_ids[album]
                 row["album"] = album
             if track_numbers and _int(item.track) != _int(tracks[tid].get("track")):
                 row["track_no"] = _int(item.track)
@@ -537,11 +780,6 @@ class LibraryEditor:
             got = ((row.get("title") or "").strip(), self._album_name(row, albums))
             if got[0] == title and (not album or got[1] == album):
                 self._mark(item, "synced", "", got)
-            elif album and got[1] != album and got[0] == title:
-                self._mark(item, "unverified",
-                           f"Renamed in iBroadcast, but it stays in the album “{got[1] or 'No album'}”: "
-                           f"iBroadcast only moves songs into albums it already has. Once iBroadcast has "
-                           f"another song in “{album}”, choose Rename in iBroadcast again.", action="none")
             else:
                 self._mark(item, "unverified",
                            f"iBroadcast still shows “{got[0]}” in the album “{got[1] or 'No album'}”.", action="send")
@@ -549,8 +787,6 @@ class LibraryEditor:
     # ---- rename ----
 
     def rename(self, song_id, new_name, push=True):
-        """Rename a song's file, rewrite its title and album tags from the new
-        name, and change its iBroadcast track in place."""
         sanitize, _, _ = self.settings()
         with self.index.lock:
             item = self._item(song_id)
@@ -568,9 +804,10 @@ class LibraryEditor:
                 os.rename(path, dest)
                 item.path = str(dest)
             try:
-                self._retag(item, title, album)
+                if not is_video(dest):    # a video keeps its own details; only its name changes
+                    self._retag(item, title, album)
             except EditError:
-                if dest != path:     # leave things as they were
+                if dest != path:
                     os.rename(dest, path)
                     item.path = str(path)
                 raise
@@ -579,13 +816,102 @@ class LibraryEditor:
             if push and item.get("pair_state") == "paired":
                 self._mark(item, "sending")
                 self.push([item])
+            elif push:
+                self.back_up_edited(item)
             return {"song": self.index.song(item), "previous_name": previous}
+
+    # ---- artist ----
+
+    def set_artist(self, song_id, artist):
+        artist = (artist or "").strip()
+        with self.index.lock:
+            item = self._item(song_id)
+            path = item.filepath
+            if _int(item.get("missing")) or not path.is_file():
+                raise EditError(f"“{path.stem}” isn't in its folder anymore.", "locate")
+            previous = item.artist or ""
+            _, _, ffmpeg = self.settings()
+            if not self.tags.set_tags(path, {"artist": artist}, ffmpeg):
+                raise EditError(f"Magpie couldn't change the artist stored in “{path.stem}”. Nothing was changed.")
+            item.artist = artist
+            item["md5"] = file_md5(path)
+            item["size"] = path.stat().st_size
+            item.store()
+            self.log(f"library: artist of {path.stem}: {previous!r} -> {artist!r}")
+            if item.get("pair_state") == "paired":
+                self._mark(item, "sending")
+                try:
+                    self._push_artist(item, artist)
+                except self.ib.IBroadcastError as exc:
+                    self.log(f"library: artist push failed: {exc} ({getattr(exc, 'detail', '')})")
+                    self._mark(item, "failed", str(exc), action=exc.action)
+            else:
+                self.back_up_edited(item)
+            return {"song": self.index.song(item), "previous_artist": previous}
+
+    # ---- folder ----
+
+    def move(self, song_id, folder, library_folder):
+        """Move a song's file into another folder, keeping its name, its
+        details and its iBroadcast track, which a move doesn't change.
+        library_folder is the listed folder that holds the new one."""
+        folder = Path(folder)
+        with self.index.lock:
+            item = self._item(song_id)
+            path = item.filepath
+            if _int(item.get("missing")) or not path.is_file():
+                raise EditError(f"“{path.stem}” isn't in its folder anymore.", "locate")
+            if not folder.is_dir():
+                raise EditError("That folder isn't available. Choose another.", "choose_folder")
+            previous = str(path.parent)
+            dest = folder / path.name
+            if dest != path:
+                if dest.exists():
+                    raise EditError(f"There's already a song called “{path.stem}” in {folder.name}. "
+                                    "Rename one of them first.", "none")
+                shutil.move(str(path), str(dest))
+                item.path = str(dest)
+            item["magpie_folder"] = str(library_folder)
+            item.store()
+            self.log(f"library: moved {path} -> {dest}")
+            return {"song": self.index.song(item), "previous_folder": previous}
+
+    def back_up_edited(self, item):
+        if is_video(item.filepath) or _int(item.get("missing")) or not self.backup_on():
+            return
+        self._mark(item, "uploading")
+        threading.Thread(target=self._upload_ids, args=([item.id],), name="magpie-upload", daemon=True).start()
+
+    def _push_artist(self, item, artist):
+        token = self._token()
+        library = self.ib.fetch_library(token)
+        tracks = self.ib.decode_table(library.get("tracks"))
+        artists = self.ib.decode_table(library.get("artists"))
+        tid = _int(item.get("ib_track_id"))
+        if tid not in tracks or tracks[tid].get("trashed"):
+            self._mark(item, "failed", "This song isn't in iBroadcast anymore.", action="upload")
+            return
+        if self._artist_name(tracks[tid], artists) == artist:
+            self._mark(item, "synced")
+            return
+        artist_id = next((aid for aid, row in sorted(artists.items())
+                          if (row.get("name") or "").strip() == artist), None)
+        if artist_id is None:
+            artist_id = self.ib.create_artist(artist, token)
+            self.log(f"library: created the iBroadcast artist {artist!r}")
+        self.ib.update_tracks([{"file_id": tid, "artist_id": artist_id, "artist": artist}], token)
+        library = self.ib.fetch_library(token)
+        row = self.ib.decode_table(library.get("tracks")).get(tid) or {}
+        got = self._artist_name(row, self.ib.decode_table(library.get("artists")))
+        if got == artist:
+            self._mark(item, "synced")
+        else:
+            self._mark(item, "unverified", f"iBroadcast still shows the artist “{got or 'none'}”.", action="artist")
 
     # ---- delete ----
 
     def delete(self, song_ids):
-        """Move each song's file to the Trash, then delete its iBroadcast track
-        for good and confirm it is gone. A song whose iBroadcast half fails
+        """A song whose iBroadcast half fails
         stays listed as failed, with its file already in the Trash."""
         from send2trash import send2trash
 
@@ -652,13 +978,19 @@ class LibraryEditor:
         The track_numbers group is filled only when include_track_numbers is
         set; otherwise those songs count as matching."""
         token = self._token()
-        tracks, albums = self._remote(token)
+        library = self.ib.fetch_library(token)
+        tracks = {tid: row for tid, row in self.ib.decode_table(library.get("tracks")).items()
+                  if not row.get("trashed")}
+        albums = self.ib.decode_table(library.get("albums"))
+        artists = self.ib.decode_table(library.get("artists"))
         md5s = self.ib.library_md5s(token)
         groups = {key: [] for key in ("tags_out_of_date", "renamed_in_ibroadcast", "changed_on_mac",
                                       "track_numbers", "not_in_ibroadcast", "only_in_ibroadcast", "missing")}
         claimed, matching, track_numbers = set(), 0, 0
         with self.index.lock:
             for item in self.index._items():
+                if is_video(item.filepath):
+                    continue
                 song = self.index.song(item)
                 tid = song["ib_track_id"]
                 if tid:
@@ -698,7 +1030,9 @@ class LibraryEditor:
                         item.store()
         groups["only_in_ibroadcast"] = sorted(
             ({"ib_track_id": tid, "remote": {"title": (row.get("title") or "").strip(),
-                                             "album": self._album_name(row, albums)}}
+                                             "album": self._album_name(row, albums),
+                                             "artist": self._artist_name(row, artists),
+                                             "length": _float(row.get("length"))}}
              for tid, row in tracks.items() if tid not in claimed),
             key=lambda e: e["remote"]["title"].casefold())
         counts = {"matching": matching, "track_numbers_only": track_numbers,
@@ -717,6 +1051,8 @@ class LibraryEditor:
             return {tid: {"deleted": int(tid) not in tracks} for tid in ids}
         if action == "delete":
             return self.delete(ids)
+        if action == "download":
+            return self.download(ids)
         outcomes = {}
         with self.index.lock:
             items = [self._item(i) for i in ids]
@@ -760,6 +1096,7 @@ class LibraryEditor:
                 # Uploading waits for iBroadcast to show each song, which can take
                 # minutes, so it runs in the background; each song's state says
                 # where it stands, and the list stays usable meanwhile.
+                items = [item for item in items if not is_video(item.filepath)]
                 for item in items:
                     self._mark(item, "uploading")
                 ids = [item.id for item in items]
@@ -770,8 +1107,7 @@ class LibraryEditor:
         return outcomes
 
     def _upload_ids(self, ids):
-        """Back up unpaired songs, pairing each with the track it becomes.
-        Runs without the index lock while it waits for iBroadcast."""
+        """Runs without the index lock while it waits for iBroadcast."""
         items = [self.index.get(i) for i in ids]
         items = [i for i in items if i is not None]
         paths = [item.filepath for item in items if item.filepath.is_file()]
@@ -819,12 +1155,65 @@ class LibraryEditor:
         return len(uploads) + len(renames) + len(deletes)
 
     def back_up(self, path):
-        """Back up one file now (the Stash button's Back Up Now)."""
         item = self.index.find(path)
         if item is None:
             raise EditError("Magpie can't find that song anymore.", "none")
+        if is_video(item.filepath):
+            raise EditError("Videos stay on this Mac; iBroadcast holds music only.", "none")
         self._mark(item, "uploading")
         threading.Thread(target=self._upload_ids, args=([item.id],), name="magpie-upload", daemon=True).start()
+
+    # ---- bringing a song from iBroadcast to this Mac ----
+
+    def download(self, track_ids):
+        """iBroadcast streams at the account's bitrate, not the file as
+        uploaded. Returns {track id: {"ok": ...}}."""
+        folder = self.audio_folder()
+        token = self._token()
+        library = self.ib.fetch_library(token)
+        tracks = self.ib.decode_table(library.get("tracks"))
+        albums = self.ib.decode_table(library.get("albums"))
+        sanitize, _, _ = self.settings()
+        with self.index.lock:
+            claimed = {_int(i.get("ib_track_id")) for i in self.index._items()}
+        outcomes = {}
+        for tid in (int(t) for t in track_ids):
+            row = tracks.get(tid)
+            if row is None or row.get("trashed"):
+                outcomes[tid] = {"ok": False, "error": "This song isn't in iBroadcast anymore.", "action": "refresh"}
+                continue
+            if tid in claimed:
+                outcomes[tid] = {"ok": False, "error": "This song is already on this Mac.", "action": "refresh"}
+                continue
+            stem = sanitize((row.get("title") or "").strip() or f"iBroadcast {tid}")
+            dest = Path(folder) / f"{stem}.mp3"
+            if dest.exists():
+                outcomes[tid] = {"ok": False, "action": "none",
+                                 "error": f"There's already a file called “{stem}” in {Path(folder).name}."}
+                continue
+            try:
+                self.ib.download_track(tid, row.get("file") or "", dest, token)
+            except self.ib.IBroadcastError as exc:
+                self.log(f"library: download {tid} failed: {exc} ({getattr(exc, 'detail', '')})")
+                outcomes[tid] = {"ok": False, "error": str(exc), "action": exc.action}
+                continue
+            with self.index.lock:
+                item = self.index.find(dest) or self.index._add(dest, folder)
+                title, album = self._expected(stem)
+                try:
+                    self._retag(item, title, album)
+                except EditError as exc:
+                    self.log(f"library: downloaded {stem} but could not tag it: {exc}")
+                item["ib_track_id"], item["pair_state"] = tid, "paired"
+                self._mark(item, "synced", "", ((row.get("title") or "").strip(), self._album_name(row, albums)))
+            self.log(f"library: downloaded iBroadcast track {tid} to {dest}")
+            outcomes[tid] = {"ok": True}
+        return outcomes
+
+    def audio_folder(self):
+        if self.audio_dir is None:
+            raise EditError("Magpie doesn't know which folder to save into. Choose one in Settings.", "choose_folder")
+        return self.audio_dir()
 
     # ---- noticing changes made in iBroadcast ----
 
