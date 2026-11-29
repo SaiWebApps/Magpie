@@ -22,6 +22,9 @@ export type Song = {
   title: string;
   album: string;
   folder: string;
+  kind: "audio" | "video";
+  artist: string;
+  length: number;
   size: number;
   ib_track_id: number;
   pair_state: "paired" | "unpaired";
@@ -38,7 +41,7 @@ export type Library = {
   reason?: string;
   scanning?: boolean;
   ibroadcast?: Account;
-  counts: { songs: number; paired: number; unpaired: number; missing: number };
+  counts: { songs: number; videos: number; paired: number; unpaired: number; missing: number };
   songs: Song[];
   album_aliases?: Record<string, string>;
   sync_counts?: Record<string, number>;
@@ -46,7 +49,23 @@ export type Library = {
 
 export type Side = { title: string; album: string };
 export type SyncEntry = Song & { local: Side; tags: Side; remote: Side; local_track?: number; remote_track?: number };
-export type RemoteOnly = { ib_track_id: number; remote: Side };
+export type RemoteOnly = { ib_track_id: number; remote: Side & { artist: string; length: number } };
+
+export type StashRecord = { title: string; artist?: string; album?: string; track?: number };
+export type StashEntry = { url: string; title: string; track: number };
+
+export type Job = {
+  id: string;
+  url: string;
+  name: string;
+  format: "mp3" | "mp4";
+  playlist: boolean;
+  folder: string | null;
+  record: { fields: StashRecord; entries: StashEntry[] | null } | null;
+  state: "queued" | "running" | "done" | "failed";
+  message: { type: "progress" | "done"; phase?: string; percent?: number; current?: number; total?: number;
+    ok?: boolean; error?: string; action?: string };
+};
 export type GroupKey = "tags_out_of_date" | "renamed_in_ibroadcast" | "changed_on_mac" | "track_numbers" |
   "not_in_ibroadcast" | "only_in_ibroadcast" | "missing";
 
@@ -73,9 +92,9 @@ export type IBroadcastState = {
 
 export type Settings = {
   ibroadcast_upload: boolean;
-  tag_from_filename: boolean;
+  show_track_numbers: boolean;
   album_aliases: Record<string, string>;
-  stash_buttons_seen?: boolean;
+  stash_format: "mp3" | "mp4";
 };
 
 /** Magpie isn't answering yet. The app starts it again within seconds, so
@@ -92,7 +111,6 @@ export class ApiError extends Error {
   }
 }
 
-/** What a person sees when something fails without an explanation. */
 export const SOMETHING_WRONG = "Something went wrong in Magpie. Try again.";
 
 let token: string | null = null;
@@ -105,9 +123,9 @@ async function getToken(): Promise<string> {
   return token;
 }
 
-/** One request to the server. A restarted server has a new token, so a 401
- * fetches it again and retries once. Only an error the server explained
- * (one with an action) is shown as it is; anything else is SOMETHING_WRONG. */
+/** A restarted server has a new token, so a 401 fetches it again and retries
+ * once. Only an error the server explained (one with an action) is shown as
+ * it is; anything else is SOMETHING_WRONG. */
 export async function call<T>(method: string, path: string, body?: unknown, retried = false): Promise<T> {
   let response: Response;
   try {
@@ -141,9 +159,18 @@ export const api = {
   setDefault: (kind: "audio" | "video", path: string) =>
     call<{ folders: Folder[] }>("POST", "/folders/default", { kind, path }),
   library: () => call<Library>("GET", "/library"),
-  sync: (trackNumbers = false) => call<SyncView>("GET", `/library/sync${trackNumbers ? "?track_numbers=1" : ""}`),
+  sync: () => call<SyncView>("GET", "/library/sync"),
+  jobs: () => call<{ jobs: Job[] }>("GET", "/jobs/recent"),
+  stash: (job: { url: string; format: "mp3" | "mp4"; playlist: boolean; folder?: string | null;
+    record?: StashRecord; entries?: StashEntry[] }) =>
+    call<Job>("POST", "/jobs", job),
   rename: (id: number, name: string) =>
     call<{ song: Song; previous_name: string }>("POST", "/library/rename", { id, name }),
+  setArtist: (id: number, artist: string) =>
+    call<{ song: Song; previous_artist: string }>("POST", "/library/artist", { id, artist }),
+  move: (id: number, folder: string) =>
+    call<{ song: Song; previous_folder: string }>("POST", "/library/move", { id, folder }),
+  waveforms: () => call<{ waveforms: Record<string, string>; pending: number }>("GET", "/library/waveforms"),
   remove: (ids: number[]) => call<Results>("POST", "/library/delete", { ids }),
   apply: (action: string, ids: number[]) => call<Results>("POST", "/library/sync/apply", { action, ids }),
   ibroadcast: () => call<IBroadcastState>("GET", "/ibroadcast"),
@@ -153,22 +180,6 @@ export const api = {
   saveSettings: (changes: Partial<Settings>) => call<Settings>("POST", "/settings", changes),
 };
 
-/** Start Magpie's background part again. Returns false when the app has
- * nothing to start, which only a fresh download of Magpie fixes. */
-export async function restartServer(): Promise<boolean> {
-  if (!inTauri) return true;
-  const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<boolean>("restart_server");
-}
-
-/** Whether the app has its background part at all. */
-export async function serverInstalled(): Promise<boolean> {
-  if (!inTauri) return true;
-  const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<boolean>("server_installed");
-}
-
-/** Open a web page in the user's browser. */
 export async function openInBrowser(url: string) {
   if (inTauri) {
     const { openUrl } = await import("@tauri-apps/plugin-opener");
@@ -178,7 +189,6 @@ export async function openInBrowser(url: string) {
   }
 }
 
-/** Show a file or folder in Finder. Returns false when it can't. */
 export async function reveal(path: string): Promise<boolean> {
   if (!inTauri) return false;
   try {
@@ -190,7 +200,6 @@ export async function reveal(path: string): Promise<boolean> {
   }
 }
 
-/** Ask for a folder with the system's folder picker. */
 export async function pickFolder(title: string): Promise<string | null> {
   if (!inTauri) return null;
   const { open } = await import("@tauri-apps/plugin-dialog");
@@ -198,7 +207,6 @@ export async function pickFolder(title: string): Promise<string | null> {
   return typeof picked === "string" ? picked : null;
 }
 
-/** Start at login, through the app's own login item. */
 export async function startAtLogin(): Promise<boolean | null> {
   if (!inTauri) return null;
   const { isEnabled } = await import("@tauri-apps/plugin-autostart");
@@ -208,23 +216,6 @@ export async function setStartAtLogin(on: boolean) {
   if (!inTauri) return;
   const { enable, disable } = await import("@tauri-apps/plugin-autostart");
   await (on ? enable() : disable());
-}
-
-/** The album and title a file name means: the whole name is the title, the
- * part before the first underscore is the album, through the album shortcuts. */
-export function parseName(stem: string, aliases: Record<string, string> = {}): Side & { shortcut?: string } {
-  const cut = stem.indexOf("_");
-  if (cut <= 0 || cut === stem.length - 1) return { title: stem, album: "" };
-  const prefix = stem.slice(0, cut).trim();
-  const album = aliases[prefix] ?? prefix;
-  return { title: stem, album, shortcut: album !== prefix ? prefix : undefined };
-}
-
-/** The name a file will actually get: the characters a Mac, Windows or Linux
- * can't use in a file name are left out, as the server does. */
-export function cleanName(name: string): string {
-  const unusable = new Set([..."/\\:*?\"<>|"]);
-  return [...name].filter((c) => !unusable.has(c) && c >= " ").join("").trim();
 }
 
 export function plural(n: number, one: string, many = `${one}s`) {

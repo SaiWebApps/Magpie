@@ -1,160 +1,233 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Button, Cell, Checkbox, Column, Dialog, Heading, Input, Menu, MenuItem, Modal, ModalOverlay,
-  Row, SearchField, Separator, Switch, Table, TableBody, TableHeader,
-  type Selection, type SortDescriptor,
+  Button, ComboBox, Dialog, DialogTrigger, Header, Heading, Input, ListBox, ListBoxItem, Menu, MenuItem, MenuSection,
+  MenuTrigger, Modal, ModalOverlay, Popover, useFilter,
 } from "react-aria-components";
 import {
-  api, ApiError, cleanName, inTauri, openInBrowser, parseName, pickFolder, plural, restartServer, reveal, SERVER,
-  serverInstalled, ServerStarting, setStartAtLogin, SOMETHING_WRONG, startAtLogin,
-  type Account, type Folder, type GroupKey, type IBroadcastState, type Library, type RemoteOnly,
-  type Settings, type Song, type SyncEntry, type SyncView,
+  api, ApiError, call, inTauri, openInBrowser, pickFolder, plural, reveal, ServerStarting, SOMETHING_WRONG,
+  type Account, type Folder, type IBroadcastState, type Job, type Library, type Song, type SyncView,
 } from "./api";
+import {
+  applySearch, buildEntries, buildItems, compareItems, DEFAULT_SORT, formatLength, ISSUES, issuesOf, nameParts,
+  sameToken, SORT_KEYS, suggestionsFor, tokenLabel, withAlbum,
+  type Entry, type Item, type Sort, type Token, type TokenField,
+} from "./items";
+import SettingsDialog, { placeColor } from "./Settings";
+import ibIcon from "./assets/ibroadcast.png";
+import "../../stash_form.js";
 
-type View = { kind: "all" } | { kind: "folder"; path: string } | { kind: "sync" } | { kind: "settings" } | { kind: "youtube" };
-type Review = { group: GroupKey; entry: SyncEntry | Song };
+declare global {
+  // eslint-disable-next-line no-var
+  var MagpieStashForm: {
+    open: (host: {
+      request: (method: string, path: string, body?: unknown) => Promise<unknown>;
+      chooseFolder: (() => Promise<string | null>) | null;
+      onStashed: (job: Job, body: unknown) => void;
+      onClose: () => void;
+    }, start: { url: string }) => { close: () => void };
+  };
+}
+
 type Act = { label: string; run: () => void; primary?: boolean };
 type Notice = { text: string; tone: "info" | "warn" | "error"; actions?: Act[] };
-type Confirm = { title: string; body: string; list?: string[]; button: string; destructive?: boolean;
-  extra?: Act; run: () => Promise<void> };
+type Confirm = { title: string; list?: string[]; button: string; run: () => Promise<void> | void };
+type Field = "name" | "artist" | "album";
+type Editing = { key: string; focus: Field; start?: string; typed?: boolean; error?: string };
+type Draft = { name: string; artist: string; folder: string };
+type Step = { field: "name" | "artist" | "folder"; id: number; value: string };
 
-/** The Sync view's groups. note describes several songs, noteOne the one song
- * shown in the details panel. */
-const GROUPS: { key: GroupKey; title: string; short: string; action: string; button: string; note: string;
-  noteOne: string; destructive?: boolean }[] = [
-  { key: "tags_out_of_date", title: "Song details out of date on this Mac", short: "Details out of date",
-    action: "fix_tags", button: "Update Details",
-    note: "The title and album stored inside these files are older than their names. Update Details fixes the files on this Mac; iBroadcast isn't changed.",
-    noteOne: "The title and album stored inside this file are older than its name. Update Details fixes the file on this Mac; iBroadcast isn't changed." },
-  { key: "renamed_in_ibroadcast", title: "Renamed in iBroadcast", short: "Renamed in iBroadcast",
-    action: "use_ibroadcast_name", button: "Use iBroadcast Names",
-    note: "These songs were renamed in iBroadcast. Use iBroadcast Names renames them on this Mac to match. iBroadcast isn't changed.",
-    noteOne: "This song was renamed in iBroadcast. Use iBroadcast Names renames it on this Mac to match. iBroadcast isn't changed." },
-  { key: "changed_on_mac", title: "Renamed on this Mac", short: "Renamed on this Mac",
-    action: "send", button: "Rename in iBroadcast",
-    note: "These songs were renamed on this Mac. Rename in iBroadcast changes them there to match; their plays and playlists are kept.",
-    noteOne: "This song was renamed on this Mac. Rename in iBroadcast changes it there to match; its plays and playlists are kept." },
-  { key: "track_numbers", title: "Track numbers differ", short: "Track number differs",
-    action: "send_track_numbers", button: "Send Track Numbers",
-    note: "Only the track number differs. Send Track Numbers gives each song in iBroadcast the track number its file has.",
-    noteOne: "Only the track number differs. Send Track Numbers gives the song in iBroadcast the track number its file has." },
-  { key: "not_in_ibroadcast", title: "Not in iBroadcast", short: "Not in iBroadcast",
-    action: "upload", button: "Back Up",
-    note: "These songs are on this Mac but not in iBroadcast. Back Up sends a copy of each.",
-    noteOne: "This song is on this Mac but not in iBroadcast. Back Up sends a copy." },
-  { key: "only_in_ibroadcast", title: "Only in iBroadcast", short: "Only in iBroadcast",
-    action: "delete_remote", button: "Delete Selected from iBroadcast…", destructive: true,
-    note: "These songs are in iBroadcast but not in any of your Magpie folders. They may be music you added to iBroadcast another way. Nothing is selected until you choose.",
-    noteOne: "" },
-  { key: "missing", title: "Missing from this Mac", short: "Missing", action: "delete",
-    button: "Delete Selected from iBroadcast…", destructive: true,
-    note: "These songs aren't in their folders anymore. If you moved them, choose Add Folder… and pick the folder they're in now. Otherwise you can delete them from iBroadcast too.",
-    noteOne: "This song isn't in its folder anymore. If you moved it, choose Add Folder… and pick the folder it's in now." },
-];
-
-const BUSY: Record<string, string> = {
-  rename: "Renaming…", delete: "Deleting…", fix_tags: "Updating…", use_ibroadcast_name: "Renaming…",
-  send: "Renaming in iBroadcast…", send_track_numbers: "Sending track numbers…", upload: "Backing up…",
-};
-
-const NO_ALBUM = "No album";
+// Nothing reads the OLD_ keys; they are cleared at start so they don't linger.
+const STACKS_KEY = "magpie.library.stacks";
+const OLD_KEYS = ["magpie.library.columns", "magpie.stash.format"];
 
 const STARTING_TOO_LONG_MS = 30000;
+// Hold to delete: nothing shows for HOLD_DELAY_MS, so a click never flashes
+// red; then the red takes HOLD_FILL_MS to fill one record, HOLD_FILL_MANY_MS
+// to fill several.
+const HOLD_DELAY_MS = 220;
+const HOLD_FILL_MS = 1000;
+const HOLD_FILL_MANY_MS = 1500;
+type Hold = {
+  keys: string[]; els: HTMLElement[]; marks: HTMLElement[]; fx: number; fy: number; x: number; y: number;
+  start: number; last: number; progress: number; boost: number; fill: number; frame: number;
+};
+const SYNC_EVERY_MS = 120000;
+
+const NOTE = <svg className="i" viewBox="0 0 16 16" fill="currentColor"><path d="M6 2.6 13 1v9.3a2.2 2.2 0 1 1-1.3-2V4.1L7.3 5.2v6.6A2.2 2.2 0 1 1 6 9.8z" /></svg>;
+const PLAY = <svg className="i" viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 2.8v10.4a.6.6 0 0 0 .9.5l8.1-5.2a.6.6 0 0 0 0-1L5.4 2.3a.6.6 0 0 0-.9.5z" /></svg>;
+const SEARCH = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6"><circle cx="7" cy="7" r="4.6" /><path d="m10.5 10.5 3.6 3.6" strokeLinecap="round" /></svg>;
+const PLUS = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M8 3v10M3 8h10" /></svg>;
+const GEAR = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4"><circle cx="8" cy="8" r="2.2" /><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4" strokeLinecap="round" /></svg>;
+const STACK = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"><path d="M8 2.2 14 5.2 8 8.2 2 5.2z" /><path d="M2 8.1 8 11.1 14 8.1M2 10.9 8 13.9 14 10.9" /></svg>;
+const FOLDER = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"><path d="M1.8 4.2c0-.6.5-1.1 1.1-1.1h3.2l1.5 1.6h5.5c.6 0 1.1.5 1.1 1.1v6.3c0 .6-.5 1.1-1.1 1.1H2.9c-.6 0-1.1-.5-1.1-1.1z" /></svg>;
+const PERSON = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4"><circle cx="8" cy="5.5" r="2.6" /><path d="M2.8 14c.6-2.8 2.8-4.4 5.2-4.4s4.6 1.6 5.2 4.4" strokeLinecap="round" /></svg>;
+const CLOCK = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"><circle cx="8" cy="8" r="6" /><path d="M8 4.6V8l2.4 1.6" /></svg>;
+const CHEVUP = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="m4 10 4-4 4 4" /></svg>;
+const FAV = <img className="fav" src={ibIcon} alt="" />;
+
+function breakAfter(text: string, mark: string) {
+  const parts = text.split(mark);
+  return parts.map((part, i) => <Fragment key={i}>{part}{i < parts.length - 1 && <>{mark}<wbr /></>}</Fragment>);
+}
+
+const isStack = (key: string) => key.startsWith("stack:");
 
 export default function App() {
   const [folders, setFolders] = useState<Folder[]>([]);
   const [library, setLibrary] = useState<Library | null>(null);
   const [sync, setSync] = useState<SyncView | null>(null);
-  const [syncError, setSyncError] = useState<ApiError | null>(null);
-  const [syncBusy, setSyncBusy] = useState(false);
-  const [showNumbers, setShowNumbers] = useState(false);
-  const [view, setView] = useState<View>({ kind: "all" });
-  const [search, setSearch] = useState("");
-  const [selection, setSelection] = useState<Selection>(new Set());
-  const [sort, setSort] = useState<SortDescriptor>({ column: "name", direction: "ascending" });
-  const [editing, setEditing] = useState<{ id: number; draft: string; error: string } | null>(null);
-  const [pending, setPending] = useState<Map<number, string>>(new Map());
-  const [inspector, setInspector] = useState(true);
-  const [notice, setNotice] = useState<Notice | null>(null);
-  const [confirm, setConfirm] = useState<Confirm | null>(null);
-  const [menu, setMenu] = useState<{ x: number; y: number; folder: Folder } | null>(null);
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [ib, setIb] = useState<IBroadcastState | null>(null);
+  const [waves, setWaves] = useState<Record<string, string>>({});
+  const [wavesPending, setWavesPending] = useState(0);
   const [startingSince, setStartingSince] = useState<number | null>(null);
   const [now, setNow] = useState(Date.now());
-  const [ib, setIb] = useState<IBroadcastState | null>(null);
+
+  const [text, setText] = useState("");
+  const [tokens, setTokens] = useState<Token[]>([]);
+  const [sort, setSort] = useState<Sort>(DEFAULT_SORT);
+  const [stacksOn, setStacksOn] = useState(() => localStorage.getItem(STACKS_KEY) === "on");
+  const [openStacks, setOpenStacks] = useState<Set<string>>(new Set());
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [editing, setEditing] = useState<Editing | null>(null);
+  const [pending, setPending] = useState<Map<string, string>>(new Map());
+  const [dropping, setDropping] = useState(false);
+  const [vanishing, setVanishing] = useState<Set<string>>(new Set());
+
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const [confirm, setConfirm] = useState<Confirm | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState<"top" | "youtube" | null>(null);
+  const [stashOpen, setStashOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
-  const undo = useRef<{ id: number; name: string }[]>([]);
+
+  const undo = useRef<Step[][]>([]);
+  const undoRef = useRef<() => void>(() => {});
   const searchRef = useRef<HTMLInputElement>(null);
+  const gridRef = useRef<HTMLDivElement>(null);
+  const activeJobs = useRef<Set<string>>(new Set());
+  const anchor = useRef<string | null>(null);
+  const holdLayer = useRef<HTMLDivElement>(null);
+  const dustLayer = useRef<HTMLDivElement>(null);
+  const hold = useRef<Hold | null>(null);
+  const swallowClick = useRef(false);
+  const selectedRef = useRef<string[]>([]);
 
   const starting = startingSince !== null;
   const account: Account = ib?.account ?? library?.ibroadcast ?? "not_connected";
+  const aliases = useMemo(() => library?.album_aliases ?? {}, [library]);
+  const query = useDeferredValue(text);
+
+  useEffect(() => { OLD_KEYS.forEach((key) => localStorage.removeItem(key)); }, []);
+  useEffect(() => { localStorage.setItem(STACKS_KEY, stacksOn ? "on" : "off"); }, [stacksOn]);
 
   // ---- loading ----
+
+  const waitForServer = (e: unknown) => {
+    if (e instanceof ServerStarting) { setStartingSince((s) => s ?? Date.now()); return true; }
+    return false;
+  };
+
+  // Each answer replaces the state only when it changed, so polling redraws nothing.
+  const last = useRef<Record<string, string>>({});
+  const changed = (name: string, value: unknown) => {
+    const json = JSON.stringify(value);
+    if (last.current[name] === json) return false;
+    last.current[name] = json;
+    return true;
+  };
 
   const loadLibrary = useCallback(async () => {
     try {
       const [f, l, i] = await Promise.all([api.folders(), api.library(), api.ibroadcast()]);
-      setFolders(f.folders);
-      setLibrary(l);
-      setIb(i);
+      if (changed("folders", f.folders)) setFolders(f.folders);
+      if (changed("library", l)) setLibrary(l);
+      if (changed("ib", i)) setIb(i);
       setStartingSince(null);
-    } catch (e) {
-      if (e instanceof ServerStarting) setStartingSince((s) => s ?? Date.now());
-    }
-  }, []);
-
-  const loadSync = useCallback(async (numbers?: boolean) => {
-    try {
-      setSync(await api.sync(numbers ?? showNumbers));
-      setSyncError(null);
-    } catch (e) {
-      if (e instanceof ServerStarting) setStartingSince((s) => s ?? Date.now());
-      else setSyncError(e as ApiError);
-    }
-  }, [showNumbers]);
-
-  useEffect(() => {
-    loadLibrary().then(() => loadSync());
+    } catch (e) { waitForServer(e); }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // The menu bar menu opens Settings or the Stash Buttons page directly.
+  const loadSync = useCallback(async () => {
+    try {
+      const view = await api.sync();
+      if (changed("sync", view)) setSync(view);
+    } catch (e) { waitForServer(e); }
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const loadWaves = useCallback(async () => {
+    try {
+      const w = await api.waveforms();
+      if (changed("waves", w.waveforms)) setWaves(w.waveforms);
+      setWavesPending(w.pending);
+    } catch (e) { waitForServer(e); }
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const refresh = useCallback(async () => { await loadLibrary(); await loadSync(); }, [loadLibrary, loadSync]);
+
+  const loadJobs = useCallback(async () => {
+    try {
+      const { jobs: list } = await api.jobs();
+      const active = new Set(list.filter((j) => j.state !== "failed").map((j) => j.id));
+      const finished = [...activeJobs.current].some((id) => !active.has(id));
+      activeJobs.current = active;
+      if (changed("jobs", list)) setJobs(list);
+      if (finished) refresh();
+    } catch (e) { waitForServer(e); }
+  }, [refresh]);
+
+  useEffect(() => { loadLibrary().then(() => { loadSync(); loadJobs(); loadWaves(); }); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
   useEffect(() => {
     if (!inTauri) return;
     let stop: (() => void) | undefined;
     import("@tauri-apps/api/event").then(({ listen }) =>
-      listen<string>("show", (e) => setView({ kind: e.payload === "settings" ? "settings" : "youtube" })))
+      listen<string>("show", (e) => setSettingsOpen(e.payload === "youtube" ? "youtube" : "top")))
       .then((unlisten) => { stop = unlisten; });
     return () => stop?.();
   }, []);
 
-  // Refresh every 15 seconds, every 3 while songs are uploading or Magpie is starting.
-  const working = (library?.songs ?? []).some((s) => s.ib_state === "uploading" || s.ib_state === "sending");
+  const songs = library?.songs ?? [];
+  const working = songs.some((s) => ["uploading", "sending", "deleting"].includes(s.ib_state)) || pending.size > 0;
   useEffect(() => {
-    const timer = setInterval(() => { setNow(Date.now()); loadLibrary(); },
-      starting ? 2000 : working ? 3000 : 15000);
+    const timer = setInterval(() => { if (starting) setNow(Date.now()); loadLibrary(); }, starting ? 2000 : working ? 3000 : 15000);
     return () => clearInterval(timer);
   }, [loadLibrary, starting, working]);
 
-  const refresh = useCallback(async () => {
-    await loadLibrary();
-    await loadSync();
-  }, [loadLibrary, loadSync]);
+  const jobsRunning = jobs.some((j) => j.state !== "failed");
+  useEffect(() => {
+    const timer = setInterval(loadJobs, jobsRunning ? 1000 : 5000);
+    return () => clearInterval(timer);
+  }, [loadJobs, jobsRunning]);
 
-  /** The button that helps with a failure the server explained. */
+  useEffect(() => {
+    const timer = setInterval(loadSync, SYNC_EVERY_MS);
+    return () => clearInterval(timer);
+  }, [loadSync]);
+
+  // Waveforms arrive in the background, a few a second, until every song has one.
+  useEffect(() => {
+    const timer = setInterval(loadWaves, wavesPending > 0 ? 4000 : 30000);
+    return () => clearInterval(timer);
+  }, [loadWaves, wavesPending]);
+  useEffect(() => { loadWaves(); }, [library, loadWaves]);
+
+  // ---- failures ----
+
   const fixFor = useCallback((action: string, retry?: () => void): Act[] => {
-    if (action === "connect_ibroadcast") return [{ label: account === "needs_permission" ? "Allow in iBroadcast…" : "Connect iBroadcast…", run: () => connect(), primary: true }];
+    if (action === "connect_ibroadcast") return [{ label: account === "needs_permission" ? "Allow…" : "Connect…", run: () => connect(), primary: true }];
     if (action === "retry" && retry) return [{ label: "Try Again", run: retry, primary: true }];
     if (action === "refresh") return [{ label: "Refresh", run: () => refresh() }];
-    if (action === "choose_folder") return [{ label: "Choose a Folder…", run: () => addFolder() }];
+    if (action === "choose_folder") return [{ label: "Settings…", run: () => setSettingsOpen("top") }];
     return [];
   }, [account]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const fail = useCallback((e: unknown, retry?: () => void) => {
-    if (e instanceof ServerStarting) { setStartingSince((s) => s ?? Date.now()); return; }
+    if (waitForServer(e)) return;
     const err = e instanceof ApiError ? e : new ApiError(SOMETHING_WRONG, "retry");
     setNotice({ text: err.message, tone: "error", actions: fixFor(err.action, retry) });
   }, [fixFor]);
 
-  // ---- connecting to iBroadcast ----
+  // ---- iBroadcast connection ----
 
   const connect = useCallback(async () => {
     setConnectOpen(true);
@@ -162,9 +235,7 @@ export default function App() {
       const state = await api.connect();
       setIb(state);
       if (state.url) await openInBrowser(state.url);
-    } catch (e) {
-      fail(e);
-    }
+    } catch (e) { fail(e); }
   }, [fail]);
 
   useEffect(() => {
@@ -175,454 +246,675 @@ export default function App() {
         setIb(state);
         if (state.account === "connected" && !state.connecting) {
           setConnectOpen(false);
-          setNotice({ text: "Connected to iBroadcast.", tone: "info" });
+          setNotice({ text: "Connected to iBroadcast", tone: "info" });
           refresh();
         }
-      } catch (e) {
-        fail(e);
-      }
+      } catch (e) { fail(e); }
     }, 2000);
     return () => clearInterval(timer);
   }, [connectOpen, fail, refresh]);
 
-  // ---- derived ----
+  // ---- records ----
 
-  const songs = library?.songs ?? [];
-  const aliases = library?.album_aliases ?? {};
-  const byId = useMemo(() => new Map(songs.map((s) => [s.id, s])), [songs]);
-  const folderOf = (path: string) => folders.find((f) => f.path === path);
+  const items = useMemo(() => buildItems(songs, sync, jobs, folders, account, aliases, pending),
+    [songs, sync, jobs, folders, account, aliases, pending]);
+  const byKey = useMemo(() => new Map(items.map((i) => [i.key, i])), [items]);
 
-  const reviews = useMemo(() => {
-    const map = new Map<number, Review>();
-    if (!sync) return map;
-    for (const g of GROUPS) {
-      if (g.key === "only_in_ibroadcast") continue;
-      for (const entry of sync.groups[g.key] as (SyncEntry | Song)[]) map.set(entry.id, { group: g.key, entry });
-    }
-    return map;
-  }, [sync]);
+  const counted = (values: string[]) => {
+    const counts = new Map<string, number>();
+    for (const v of values) if (v) counts.set(v, (counts.get(v) ?? 0) + 1);
+    return [...counts].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count);
+  };
+  const albums = useMemo(() => counted(items.map((i) => i.album)), [items]);
+  const artists = useMemo(() => counted(items.map((i) => i.artist)), [items]);
 
-  const status = useCallback((s: Song) => statusOf(s, reviews, pending, account), [reviews, pending, account]);
+  const visible = useMemo(() => applySearch(items, tokens, query).sort((a, b) => compareItems(a, b, sort)),
+    [items, tokens, query, sort]);
+  const entries = useMemo(() => buildEntries(visible, stacksOn, sort), [visible, stacksOn, sort]);
 
-  const visible = useMemo(() => {
-    const words = search.toLowerCase().split(" ").filter(Boolean);
-    const rows = songs.filter((s) => {
-      if (view.kind === "folder" && s.folder !== view.path) return false;
-      const hay = `${s.name} ${s.album} ${s.title}`.toLowerCase();
-      return words.every((w) => hay.includes(w));
-    });
-    const key = (sort.column ?? "name") as "name" | "album" | "folder" | "status";
-    const value = (s: Song) => key === "status" ? status(s).label
-      : key === "folder" ? (folderOf(s.folder)?.name ?? "") : s[key] || "";
-    rows.sort((a, b) => value(a).localeCompare(value(b), undefined, { sensitivity: "base", numeric: true }));
-    if (sort.direction === "descending") rows.reverse();
-    return rows;
-  }, [songs, view, search, sort, status, folders]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The records in the order the arrow keys walk them: a closed stack is one
+  // stop, an open one is its records.
+  const displayKeys = useMemo(() => entries.flatMap((e) =>
+    e.type === "item" ? [e.key] : openStacks.has(e.key) ? e.items.map((i) => i.key) : [e.key]), [entries, openStacks]);
 
-  const selectedIds = useMemo(() => {
-    if (selection === "all") return visible.map((s) => s.id);
-    return [...selection].map(Number).filter((id) => byId.has(id));
-  }, [selection, visible, byId]);
-  const selected = selectedIds.length === 1 ? byId.get(selectedIds[0]) ?? null : null;
+  const selectedKeys = useMemo(() => [...selected].filter((k) => byKey.has(k)), [selected, byKey]);
+  selectedRef.current = selectedKeys;
 
   // ---- actions ----
 
-  const busy = (ids: number[], label: string | null) =>
-    setPending((p) => { const n = new Map(p); ids.forEach((i) => (label ? n.set(i, label) : n.delete(i))); return n; });
+  const busy = (keys: string[], on: boolean) => setPending((p) => {
+    const n = new Map(p);
+    keys.forEach((k) => (on ? n.set(k, "busy") : n.delete(k)));
+    return n;
+  });
 
-  const applyIds = useCallback(async (action: string, ids: number[], quiet = false) => {
-    busy(ids, BUSY[action] ?? "Working…");
+  const apply = useCallback(async (action: string, keys: string[]) => {
+    if (!keys.length) return;
+    const ids = keys.map((k) => Number(k.slice(1)));
+    busy(keys, true);
     try {
       const { results } = await api.apply(action, ids);
-      if (!quiet) {
-        setNotice(summarize(action, results, ids, byId, (again) => applyIds(action, again), fixFor, (id) => {
-          const song = byId.get(id);
-          if (song) { setView({ kind: "all" }); setSelection(new Set([id])); setEditing({ id, draft: song.name, error: "" }); }
-        }));
+      const bad = Object.values(results).filter((r) => r.ok === false || r.deleted === false);
+      if (bad.length) {
+        const first = bad[0];
+        setNotice({ tone: "warn", text: first.error || SOMETHING_WRONG, actions: fixFor(first.action ?? "retry", () => apply(action, keys)) });
       }
     } catch (e) {
-      fail(e, () => applyIds(action, ids));
+      fail(e, () => apply(action, keys));
     } finally {
-      busy(ids, null);
+      busy(keys, false);
       await refresh();
     }
-  }, [byId, fail, fixFor, refresh]);
+  }, [fail, fixFor, refresh]);
 
-  const rename = useCallback(async (song: Song, name: string, isUndo = false) => {
-    const clean = name.trim();
-    if (!clean || clean === song.name) { setEditing(null); return; }
-    setEditing(null);
-    busy([song.id], BUSY.rename);
-    try {
-      const result = await api.rename(song.id, clean);
-      const doUndo = () => rename(result.song, result.previous_name, true);
-      if (!isUndo) undo.current.push({ id: song.id, name: result.previous_name });
-      const actions: Act[] = isUndo ? [] : [{ label: "Undo", run: doUndo }];
-      const state = result.song.ib_state;
-      if (song.pair_state !== "paired") {
-        setNotice({ text: `Renamed to “${result.song.name}”.`, tone: "info", actions });
-      } else if (state === "synced") {
-        setNotice({ text: `Renamed to “${result.song.name}” here and in iBroadcast.`, tone: "info", actions });
-      } else {
-        const fix = result.song.ib_action === "send" || result.song.ib_action === "retry"
-          ? [{ label: "Send to iBroadcast Again", run: () => applyIds("send", [song.id]), primary: true }]
-          : fixFor(result.song.ib_action);
-        setNotice({ text: `Renamed to “${result.song.name}” on this Mac. ${result.song.ib_message}`, tone: "warn", actions: [...fix, ...actions] });
-      }
-    } catch (e) {
-      if (e instanceof ApiError && e.action === "rename_again") {
-        setEditing({ id: song.id, draft: clean, error: e.message });
-      } else {
-        fail(e, () => rename(song, clean, isUndo));
-      }
-    } finally {
-      busy([song.id], null);
-      await refresh();
-    }
-  }, [applyIds, fail, fixFor, refresh]);
-
-  const runDelete = useCallback(async (ids: number[]) => {
-    busy(ids, BUSY.delete);
-    try {
-      const { results } = await api.remove(ids);
-      const failed = Object.entries(results).filter(([, r]) => !r.deleted);
-      if (failed.length) {
-        const first = byId.get(Number(failed[0][0]));
-        const reason = failed[0][1].error ?? "";
-        const retry = () => runDelete(failed.map(([id]) => Number(id)));
-        setNotice({
-          tone: "error",
-          text: failed.length === 1
-            ? `“${first?.name}” is in the Trash, but iBroadcast still has it. ${reason}`
-            : `${plural(ids.length, "song")} are in the Trash, but iBroadcast still has ${failed.length} of them. ${reason}`,
-          actions: failed[0][1].action === "connect_ibroadcast" ? fixFor("connect_ibroadcast") : [{ label: "Try Again", run: retry, primary: true }],
-        });
-      } else {
-        setNotice({ tone: "info", text: ids.length === 1 ? `Deleted “${byId.get(ids[0])?.name}”.` : `Deleted ${plural(ids.length, "song")}.` });
-        setSelection(new Set());
-      }
-    } catch (e) {
-      fail(e, () => runDelete(ids));
-    } finally {
-      busy(ids, null);
-      await refresh();
-    }
-  }, [byId, fail, fixFor, refresh]);
-
-  const askDelete = useCallback((ids: number[]) => {
-    const chosen = ids.map((i) => byId.get(i)).filter(Boolean) as Song[];
-    if (!chosen.length) return;
-    const names = chosen.map((s) => s.name);
-    const one = chosen.length === 1;
-    const onDisk = chosen.filter((s) => !s.missing);
-    const inIb = chosen.filter((s) => s.pair_state === "paired");
-    let body: string;
-    let button = "Delete";
-    if (!onDisk.length && !inIb.length) {
-      body = one ? `“${names[0]}” is no longer on this Mac or in iBroadcast. This removes it from Magpie's list.`
-        : "These songs are no longer on this Mac or in iBroadcast. This removes them from Magpie's list.";
-      button = "Remove";
+  const reportSaved = useCallback((before: Song, after: Song, toIbroadcast: boolean, actions: Act[]) => {
+    if (toIbroadcast && before.pair_state === "paired" && after.ib_state !== "synced") {
+      const again = after.ib_action === "send" || after.ib_action === "retry"
+        ? [{ label: "Send Again", run: () => apply("send", [`s${before.id}`]), primary: true }]
+        : fixFor(after.ib_action);
+      setNotice({ tone: "warn", text: after.ib_message || "Saved on this Mac only", actions: [...again, ...actions] });
     } else {
-      body = [
-        onDisk.length ? (one ? "The file moves to the Trash." : "The files move to the Trash.") : "",
-        inIb.length ? (one ? "iBroadcast permanently deletes its copy and its plays." : "iBroadcast permanently deletes their copies and plays.") : "",
-      ].filter(Boolean).join(" ");
+      setNotice({ tone: "info", text: "Saved", actions });
     }
-    setConfirm({
-      title: one ? `Delete “${names[0]}”?` : `Delete ${plural(chosen.length, "song")}?`,
-      body, button, list: one ? undefined : names, run: () => runDelete(chosen.map((s) => s.id)),
-    });
-  }, [byId, runDelete]);
+  }, [apply, fixFor]);
 
-  const deleteRemote = useCallback((entries: RemoteOnly[]) => {
-    const ids = entries.map((e) => e.ib_track_id);
-    setConfirm({
-      title: `Delete ${plural(ids.length, "song")} from iBroadcast?`,
-      body: "iBroadcast permanently deletes them and their plays. Nothing on this Mac changes.",
-      list: entries.map((e) => e.remote.title), button: "Delete",
-      run: async () => {
-        setSyncBusy(true);
-        try {
-          const { results } = await api.apply("delete_remote", ids);
-          const left = Object.values(results).filter((r) => !r.deleted).length;
-          setNotice(left
-            ? { tone: "error", text: `iBroadcast didn't delete ${plural(left, "song")}.`, actions: [{ label: "Try Again", run: () => deleteRemote(entries), primary: true }] }
-            : { tone: "info", text: `Deleted ${plural(ids.length, "song")} from iBroadcast.` });
-        } catch (e) {
-          fail(e, () => deleteRemote(entries));
-        } finally {
-          setSyncBusy(false);
-          await refresh();
-        }
-      },
-    });
+  /** The name carries the album. */
+  const saveRecord = useCallback(async (item: Item, draft: Draft) => {
+    setEditing(null);
+    const song = item.song;
+    if (!song) return;
+    const name = draft.name.trim();
+    const artist = draft.artist.trim();
+    const wantName = !!name && name !== song.name;
+    const wantArtist = artist !== song.artist;
+    const wantFolder = !!draft.folder && draft.folder !== item.dir;
+    if (!wantName && !wantArtist && !wantFolder) return;
+    const steps: Step[] = [];
+    let after = song;
+    busy([item.key], true);
+    try {
+      if (wantName) {
+        const r = await api.rename(song.id, name);
+        steps.push({ field: "name", id: song.id, value: r.previous_name });
+        after = r.song;
+      }
+      if (wantArtist) {
+        const r = await api.setArtist(song.id, artist);
+        steps.push({ field: "artist", id: song.id, value: r.previous_artist });
+        after = r.song;
+      }
+      if (wantFolder) {
+        const r = await api.move(song.id, draft.folder);
+        steps.push({ field: "folder", id: song.id, value: r.previous_folder });
+        after = r.song;
+      }
+      undo.current.push(steps);
+      reportSaved(song, after, wantName || wantArtist, [{ label: "Undo", run: () => undoRef.current() }]);
+    } catch (e) {
+      if (steps.length) undo.current.push(steps);
+      if (e instanceof ApiError && e.action === "rename_again") {
+        setEditing({ key: item.key, focus: "name", start: name, error: e.message });
+      } else {
+        fail(e, () => saveRecord(item, draft));
+      }
+    } finally {
+      busy([item.key], false);
+      await refresh();
+    }
+  }, [fail, refresh, reportSaved]);
+
+  const undoLast = useCallback(async () => {
+    const steps = undo.current.pop();
+    if (!steps?.length) return;
+    const keys = [...new Set(steps.map((st) => `s${st.id}`))];
+    busy(keys, true);
+    try {
+      for (const step of [...steps].reverse()) {
+        if (step.field === "name") await api.rename(step.id, step.value);
+        else if (step.field === "artist") await api.setArtist(step.id, step.value);
+        else await api.move(step.id, step.value);
+      }
+      setNotice({ tone: "info", text: "Saved" });
+    } catch (e) {
+      fail(e);
+    } finally {
+      busy(keys, false);
+      await refresh();
+    }
   }, [fail, refresh]);
 
-  const addFolder = useCallback(async () => {
-    const path = inTauri ? await pickFolder("Add a Music Folder") : window.prompt("Folder to add:");
-    if (!path) return;
+  const moveSongs = useCallback(async (list: Item[], folder: string) => {
+    const movable = list.filter((i) => i.song && !i.song.missing && i.dir !== folder);
+    if (!movable.length) return;
+    const keys = movable.map((i) => i.key);
+    const steps: Step[] = [];
+    busy(keys, true);
     try {
-      setFolders((await api.addFolder(path)).folders);
-      setNotice({ tone: "info", text: `Added “${path.split("/").pop()}”. Looking for songs…` });
-      setTimeout(loadLibrary, 1500);
+      for (const item of movable) {
+        const r = await api.move(item.song!.id, folder);
+        steps.push({ field: "folder", id: item.song!.id, value: r.previous_folder });
+      }
+      undo.current.push(steps);
+      setNotice({ tone: "info", text: "Moved", actions: [{ label: "Undo", run: () => undoRef.current() }] });
     } catch (e) {
-      fail(e);
+      if (steps.length) undo.current.push(steps);
+      fail(e, () => moveSongs(list, folder));
+    } finally {
+      busy(keys, false);
+      await refresh();
     }
-  }, [fail, loadLibrary]);
+  }, [fail, refresh]);
+  undoRef.current = undoLast;
 
-  /** The folder moved or its drive was renamed: point Magpie at where it is now. */
-  const locateFolder = useCallback(async (folder: Folder) => {
-    const path = await pickFolder(`Where is “${folder.name}” now?`);
-    if (!path) return;
+  const runDelete = useCallback(async (keys: string[]) => {
+    const local = keys.filter((k) => k[0] === "s").map((k) => Number(k.slice(1)));
+    const remote = keys.filter((k) => k[0] === "t").map((k) => Number(k.slice(1)));
+    busy(keys, true);
     try {
-      await api.addFolder(path);
-      if (folder.audio_default) await api.setDefault("audio", path);
-      if (folder.video_default) await api.setDefault("video", path);
+      const results = {
+        ...(local.length ? (await api.remove(local)).results : {}),
+        ...(remote.length ? (await api.apply("delete_remote", remote)).results : {}),
+      };
+      const failed = Object.values(results).filter((r) => !r.deleted);
+      if (failed.length) {
+        setNotice({ tone: "error", text: failed[0].error || "iBroadcast didn't delete it",
+          actions: failed[0].action === "connect_ibroadcast" ? fixFor("connect_ibroadcast") : [{ label: "Try Again", run: () => runDelete(keys), primary: true }] });
+      } else {
+        setNotice({ tone: "info", text: keys.length === 1 ? "Deleted" : `Deleted ${plural(keys.length, "item")}` });
+        setSelected(new Set());
+      }
+    } catch (e) {
+      fail(e, () => runDelete(keys));
+    } finally {
+      busy(keys, false);
+      await refresh();
+    }
+  }, [fail, fixFor, refresh]);
+
+  const askDelete = useCallback((keys: string[]) => {
+    const chosen = keys.map((k) => byKey.get(k)).filter((i): i is Item => !!i && (!!i.song || !!i.remote));
+    if (!chosen.length) return;
+    const one = chosen.length === 1;
+    setConfirm({
+      title: one ? `Delete “${chosen[0].name}”?` : `Delete ${plural(chosen.length, "item")}?`,
+      list: one ? undefined : chosen.map((i) => i.name),
+      button: "Delete",
+      run: () => runDelete(chosen.map((i) => i.key)),
+    });
+  }, [byKey, runDelete]);
+
+  const retryJob = useCallback(async (job: Job) => {
+    try {
+      await api.stash({ url: job.url, format: job.format, playlist: job.playlist, folder: job.folder,
+        record: job.record?.fields ?? { title: job.name }, entries: job.record?.entries ?? undefined });
+      await loadJobs();
+    } catch (e) { fail(e, () => retryJob(job)); }
+  }, [fail, loadJobs]);
+
+  // A dropped link stashes at once; the server fills in its record from YouTube.
+  const stash = useCallback(async (url: string) => {
+    let playlist = false;
+    try {
+      const u = new URL(url);
+      playlist = !u.searchParams.get("v") && !!u.searchParams.get("list");
+    } catch { /* the server says what's wrong with it */ }
+    try {
+      const { stash_format } = await api.settings();
+      await api.stash({ url, format: stash_format, playlist });
+      await loadJobs();
+    } catch (e) { fail(e); }
+  }, [fail, loadJobs]);
+
+  useEffect(() => {
+    if (!stashOpen) return;
+    const form = MagpieStashForm.open({
+      request: (method, path, body) => call(method, path, body),
+      chooseFolder: inTauri ? () => pickFolder("Save to") : null,
+      onStashed: () => { loadJobs(); },
+      onClose: () => setStashOpen(false),
+    }, { url: "" });
+    return () => form.close();
+  }, [stashOpen, loadJobs]);
+
+  const locateFolder = useCallback(async (path: string) => {
+    const folder = folders.find((f) => f.path === path);
+    if (!folder) return;
+    const picked = await pickFolder(`Where is “${folder.name}” now?`);
+    if (!picked) return;
+    try {
+      await api.addFolder(picked);
+      if (folder.audio_default) await api.setDefault("audio", picked);
+      if (folder.video_default) await api.setDefault("video", picked);
       setFolders((await api.removeFolder(folder.path)).folders);
-      setView({ kind: "folder", path });
-      setNotice({ tone: "info", text: `Magpie now uses “${path.split("/").pop()}” in place of “${folder.name}”.` });
       setTimeout(loadLibrary, 1500);
-    } catch (e) {
-      fail(e);
-    }
-  }, [fail, loadLibrary]);
+    } catch (e) { fail(e); }
+  }, [folders, fail, loadLibrary]);
 
-  const folderAction = useCallback(async (key: string, folder: Folder) => {
-    setMenu(null);
-    try {
-      if (key === "audio" || key === "video") {
-        setFolders((await api.setDefault(key, folder.path)).folders);
-        setNotice({ tone: "info", text: `${key === "audio" ? "Audio" : "Video"} downloads now go to “${folder.name}”.` });
-      }
-      if (key === "finder" && !(await reveal(folder.path))) {
-        setNotice({ tone: "error", text: `Couldn't show “${folder.name}” in Finder. It may have been moved.` });
-      }
-      if (key === "locate") await locateFolder(folder);
-      if (key === "remove") {
-        setConfirm({
-          title: `Remove “${folder.name}” from Magpie?`,
-          body: "Its songs leave Magpie's list. The files stay in Finder, and nothing changes in iBroadcast.",
-          button: "Remove",
-          run: async () => {
-            try {
-              setFolders((await api.removeFolder(folder.path)).folders);
-              setView({ kind: "all" });
-              setNotice({ tone: "info", text: `Removed “${folder.name}” from Magpie. Its files are still in Finder.` });
-              await loadLibrary();
-            } catch (e) {
-              fail(e);
-            }
-          },
-        });
-      }
-    } catch (e) {
-      fail(e);
-    }
-  }, [fail, loadLibrary, locateFolder]);
+  const act = useMemo<Actions>(() => ({
+    download: (item) => apply("download", [item.key]),
+    retry: (item) => { if (item.job) retryJob(item.job); },
+    fixTags: (item) => apply("fix_tags", [item.key]),
+    locate: (path) => locateFolder(path),
+    remove: (item) => askDelete([item.key]),
+    ib: (item, action) => apply(action, [item.key]),
+    backUp: (list) => apply("upload", list.map((i) => i.key)),
+    connect,
+    reveal: (path) => { reveal(path); },
+    folders,
+    targets: (item) => {
+      const keys = selectedRef.current;
+      if (keys.length < 2 || !keys.includes(item.key)) return [item];
+      return keys.map((k) => byKey.get(k)).filter((i): i is Item => !!i);
+    },
+    moveTo: async (list, folder) => {
+      const target = folder ?? await pickFolder(list.length === 1 ? list[0].name : plural(list.length, "song"));
+      if (target) moveSongs(list, target);
+    },
+  }), [apply, retryJob, locateFolder, askDelete, connect, folders, byKey, moveSongs]);
 
-  const showInFinder = useCallback(async (song: Song) => {
-    if (!(await reveal(song.path))) setNotice({ tone: "error", text: `Couldn't show “${song.name}” in Finder. It may have been moved.` });
+  // ---- selecting and editing ----
+
+  const startEdit = useCallback((key: string, focus: Field, typed?: string) => {
+    const item = byKey.get(key);
+    if (!item?.song || item.song.missing) return;
+    setSelected(new Set([key]));
+    setCursor(key);
+    setEditing({ key, focus, start: typed, typed: typed !== undefined });
+  }, [byKey]);
+
+  const toggleStack = useCallback((key: string) => setOpenStacks((s) => {
+    const n = new Set(s);
+    if (n.has(key)) n.delete(key); else n.add(key);
+    return n;
+  }), []);
+
+  const select = useCallback((key: string, toggle: boolean, range: boolean) => {
+    setCursor(key);
+    setSelected((prev) => {
+      if (range && anchor.current) {
+        const a = displayKeys.indexOf(anchor.current), b = displayKeys.indexOf(key);
+        if (a >= 0 && b >= 0) {
+          const [lo, hi] = a < b ? [a, b] : [b, a];
+          return new Set(displayKeys.slice(lo, hi + 1).filter((k) => !isStack(k)));
+        }
+      }
+      anchor.current = key;
+      if (toggle) {
+        const n = new Set(prev);
+        if (n.has(key)) n.delete(key); else n.add(key);
+        return n;
+      }
+      return new Set([key]);
+    });
+  }, [displayKeys]);
+
+  const onGridClick = (e: React.MouseEvent) => {
+    if (swallowClick.current) { swallowClick.current = false; return; }
+    const target = e.target as HTMLElement;
+    if (!e.currentTarget.contains(target)) return;
+    if (target.closest(".editing")) return;
+    const card = target.closest("[data-key]") as HTMLElement | null;
+    if (!card) {
+      if (!target.closest("button")) { setSelected(new Set()); setCursor(null); }
+      return;
+    }
+    const key = card.dataset.key!;
+    if (isStack(key)) {
+      setCursor(key);
+      if (!target.closest("button")) toggleStack(key);
+      return;
+    }
+    select(key, e.metaKey, e.shiftKey);
+  };
+
+  const onGridDoubleClick = (e: React.MouseEvent) => {
+    const target = e.target as HTMLElement;
+    if (!e.currentTarget.contains(target)) return;
+    const field = (target.closest("[data-field]") as HTMLElement | null)?.dataset.field as Field | undefined;
+    const key = (target.closest("[data-key]") as HTMLElement | null)?.dataset.key;
+    if (field && key && !isStack(key)) startEdit(key, field);
+  };
+
+  // No right-click menu anywhere in the window, not even the web view's own.
+  useEffect(() => {
+    const none = (e: MouseEvent) => e.preventDefault();
+    window.addEventListener("contextmenu", none, true);
+    return () => window.removeEventListener("contextmenu", none, true);
   }, []);
 
-  // ---- keyboard: ⌘F search, ⌘I details, ⌘Z undo rename, ⌘⌫ delete ----
+  const columns = () => {
+    const el = gridRef.current;
+    return el ? Math.max(1, getComputedStyle(el).gridTemplateColumns.split(" ").length) : 1;
+  };
+
+  const step = useCallback((by: number) => {
+    if (!displayKeys.length) return;
+    const at = cursor ? displayKeys.indexOf(cursor) : -1;
+    const next = displayKeys[at < 0 ? 0 : Math.min(displayKeys.length - 1, Math.max(0, at + by))];
+    setCursor(next);
+    anchor.current = next;
+    setSelected(isStack(next) ? new Set() : new Set([next]));
+  }, [displayKeys, cursor]);
+
+  useEffect(() => {
+    if (!cursor) return;
+    document.querySelector(`[data-key="${CSS.escape(cursor)}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [cursor]);
+
+  // ---- keyboard ----
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const typing = (e.target as HTMLElement).tagName === "INPUT";
-      if (e.metaKey && e.key === "f") { e.preventDefault(); searchRef.current?.focus(); }
-      else if (e.metaKey && e.key === "i") { e.preventDefault(); setInspector((v) => !v); }
-      else if (e.metaKey && e.key === "z" && !typing) {
+      const target = e.target as HTMLElement;
+      const typing = target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable;
+      const modal = !!settingsOpen || stashOpen || !!confirm || connectOpen;
+      if (e.metaKey) {
+        if (e.key === "f") { e.preventDefault(); searchRef.current?.focus(); }
+        else if (e.key === "n") { e.preventDefault(); setStashOpen(true); }
+        else if (e.key === ",") { e.preventDefault(); setSettingsOpen("top"); }
+        else if (e.key === "z" && !typing) { e.preventDefault(); undoRef.current(); }
+        else if (e.key === "Backspace" && !typing) { e.preventDefault(); askDelete(selectedKeys); }
+        else if (e.key === "a" && !typing && !modal) { e.preventDefault(); setSelected(new Set(displayKeys.filter((k) => !isStack(k)))); }
+        return;
+      }
+      if (typing || modal || editing || e.ctrlKey || e.altKey) return;
+      if (target.closest("[role='dialog'], .pop")) return;
+      if (target.tagName === "BUTTON" && (e.key === "Enter" || e.key === " ")) return;
+      if (e.key === "ArrowRight") { e.preventDefault(); step(1); }
+      else if (e.key === "ArrowLeft") { e.preventDefault(); step(-1); }
+      else if (e.key === "ArrowDown") { e.preventDefault(); step(columns()); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); step(-columns()); }
+      else if (e.key === "Enter") {
+        if (cursor && isStack(cursor)) { e.preventDefault(); toggleStack(cursor); }
+        else if (selectedKeys.length === 1) { e.preventDefault(); startEdit(selectedKeys[0], "name"); }
+      }
+      else if (e.key === "Escape") { setSelected(new Set()); setCursor(null); }
+      else if (e.key.length === 1 && e.key !== " " && selectedKeys.length === 1) {
         e.preventDefault();
-        const last = undo.current.pop();
-        const song = last && byId.get(last.id);
-        if (last && song) rename(song, last.name, true);
-      } else if (e.metaKey && e.key === "Backspace" && !typing) { e.preventDefault(); askDelete(selectedIds); }
+        startEdit(selectedKeys[0], "name", e.key);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [byId, rename, askDelete, selectedIds]);
+  }, [settingsOpen, stashOpen, confirm, connectOpen, editing, cursor, selectedKeys, displayKeys, step, startEdit, toggleStack, askDelete]);
+
+  // ---- hold to delete ----
+
+  const drawHold = (h: Hold) => {
+    const layer = holdLayer.current;
+    if (!layer || h.progress <= 0) return;
+    swallowClick.current = true;
+    if (!h.marks.length) {
+      h.marks = h.els.map(() => layer.appendChild(Object.assign(document.createElement("div"), { className: "hold" })));
+      if (h.keys.length > 1) {
+        const count = layer.appendChild(Object.assign(document.createElement("div"), { className: "hold-count" }));
+        count.textContent = h.keys.length.toLocaleString();
+        Object.assign(count.style, { left: `${h.x}px`, top: `${h.y - 14}px` });
+      }
+    }
+    h.els.forEach((el, i) => {
+      const r = el.getBoundingClientRect();
+      const cx = h.fx * r.width, cy = h.fy * r.height;
+      const reach = Math.max(Math.hypot(cx, cy), Math.hypot(r.width - cx, cy), Math.hypot(cx, r.height - cy), Math.hypot(r.width - cx, r.height - cy));
+      Object.assign(h.marks[i].style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px`,
+        clipPath: `circle(${(h.progress * reach).toFixed(1)}px at ${cx.toFixed(1)}px ${cy.toFixed(1)}px)` });
+    });
+  };
+
+  const cancelHold = useCallback(() => {
+    const h = hold.current;
+    if (!h) return;
+    cancelAnimationFrame(h.frame);
+    hold.current = null;
+    holdLayer.current?.replaceChildren();
+  }, []);
+
+  const dissolve = (el: HTMLElement) => {
+    const layer = dustLayer.current;
+    if (!layer || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const r = el.getBoundingClientRect();
+    const color = getComputedStyle(el).getPropertyValue("--c").trim() || "var(--crit)";
+    for (let i = 0; i < 64; i++) {
+      const speck = document.createElement("span");
+      speck.className = "dust";
+      const size = 3 + Math.random() * 5;
+      Object.assign(speck.style, { left: `${r.left + Math.random() * r.width}px`, top: `${r.top + Math.random() * r.height}px`,
+        width: `${size}px`, height: `${size}px`, background: color, animationDelay: `${Math.random() * 120}ms` });
+      speck.style.setProperty("--dx", `${(Math.random() - 0.5) * 140}px`);
+      speck.style.setProperty("--dy", `${-30 - Math.random() * 110}px`);
+      speck.addEventListener("animationend", () => speck.remove());
+      layer.appendChild(speck);
+    }
+  };
+
+  const finishHold = useCallback((h: Hold) => {
+    hold.current = null;
+    holdLayer.current?.replaceChildren();
+    h.els.forEach(dissolve);
+    setVanishing((v) => new Set([...v, ...h.keys]));
+    runDelete(h.keys).finally(() => setVanishing((v) => {
+      const n = new Set(v);
+      h.keys.forEach((k) => n.delete(k));
+      return n;
+    }));
+  }, [runDelete]);
+
+  const onPointerDown = (e: React.PointerEvent) => {
+    swallowClick.current = false;
+    if (e.button !== 0 || e.metaKey || e.shiftKey || e.ctrlKey) return;
+    const target = e.target as HTMLElement;
+    if (!e.currentTarget.contains(target)) return;
+    if (target.closest("button, input, .editing, .pop, .stackwrap")) return;
+    const el = target.closest("[data-key]") as HTMLElement | null;
+    const key = el?.dataset.key;
+    const deletable = (k: string) => { const i = byKey.get(k); return !!i && (!!i.song || !!i.remote); };
+    if (!el || !key || !deletable(key)) return;
+    // A hold covers the selection. Pressing a record outside it selects that
+    // record alone first, so what's highlighted is always what would go.
+    const inSelection = selectedKeys.includes(key);
+    if (!inSelection) { setSelected(new Set([key])); setCursor(key); anchor.current = key; }
+    const keys = inSelection ? [key, ...selectedKeys.filter((k) => k !== key && deletable(k))] : [key];
+    const els = [el, ...keys.slice(1).map((k) => document.querySelector(`[data-key="${CSS.escape(k)}"]`) as HTMLElement | null)
+      .filter((x): x is HTMLElement => !!x)];
+    cancelHold();
+    const r = el.getBoundingClientRect();
+    const now = performance.now();
+    const h: Hold = { keys, els, marks: [], fx: (e.clientX - r.left) / r.width, fy: (e.clientY - r.top) / r.height,
+      x: e.clientX, y: e.clientY, start: now, last: now, progress: 0, boost: 1,
+      fill: keys.length > 1 ? HOLD_FILL_MANY_MS : HOLD_FILL_MS, frame: 0 };
+    hold.current = h;
+    const tick = (t: number) => {
+      if (hold.current !== h) return;
+      if (t - h.start > HOLD_DELAY_MS) h.progress = Math.min(1, h.progress + ((t - h.last) * h.boost) / h.fill);
+      h.last = t;
+      drawHold(h);
+      if (h.progress >= 1) finishHold(h);
+      else h.frame = requestAnimationFrame(tick);
+    };
+    h.frame = requestAnimationFrame(tick);
+  };
+
+  useEffect(() => {
+    const moved = (e: PointerEvent) => {
+      const h = hold.current;
+      if (h && Math.hypot(e.clientX - h.x, e.clientY - h.y) > 6) cancelHold();
+    };
+    // A force click on the trackpad fills it faster.
+    const force = (e: Event) => {
+      const h = hold.current;
+      const pressure = (e as MouseEvent & { webkitForce?: number }).webkitForce ?? 0;
+      if (h && pressure >= 2) h.boost = 4;
+    };
+    window.addEventListener("pointermove", moved, true);
+    window.addEventListener("pointerup", cancelHold, true);
+    window.addEventListener("pointercancel", cancelHold, true);
+    window.addEventListener("wheel", cancelHold, true);
+    window.addEventListener("blur", cancelHold);
+    window.addEventListener("webkitmouseforcedown", force, true);
+    window.addEventListener("webkitmouseforcechanged", force, true);
+    return () => {
+      window.removeEventListener("pointermove", moved, true);
+      window.removeEventListener("pointerup", cancelHold, true);
+      window.removeEventListener("pointercancel", cancelHold, true);
+      window.removeEventListener("wheel", cancelHold, true);
+      window.removeEventListener("blur", cancelHold);
+      window.removeEventListener("webkitmouseforcedown", force, true);
+      window.removeEventListener("webkitmouseforcechanged", force, true);
+    };
+  }, [cancelHold]);
+
+  useEffect(() => {
+    if (notice?.tone !== "info") return;
+    const timer = setTimeout(() => setNotice((n) => (n === notice ? null : n)), 6000);
+    return () => clearTimeout(timer);
+  }, [notice]);
+
+  // ---- dropping a link on the window stashes it ----
+
+  useEffect(() => {
+    const isLink = (e: DragEvent) => {
+      const types = [...(e.dataTransfer?.types ?? [])];
+      return !types.includes("Files") && (types.includes("text/uri-list") || types.includes("text/plain"));
+    };
+    const over = (e: DragEvent) => {
+      if (!isLink(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      setDropping(true);
+    };
+    const leave = (e: DragEvent) => { if (!e.relatedTarget) setDropping(false); };
+    const end = () => setDropping(false);
+    const drop = (e: DragEvent) => {
+      if (!isLink(e) || !e.dataTransfer) return;
+      e.preventDefault();
+      setDropping(false);
+      const url = linkIn(e.dataTransfer);
+      if (url) stash(url);
+      else setNotice({ tone: "warn", text: "Magpie can only stash a link." });
+    };
+    window.addEventListener("dragenter", over);
+    window.addEventListener("dragover", over);
+    window.addEventListener("dragleave", leave);
+    window.addEventListener("dragend", end);
+    window.addEventListener("drop", drop);
+    return () => {
+      window.removeEventListener("dragenter", over);
+      window.removeEventListener("dragover", over);
+      window.removeEventListener("dragleave", leave);
+      window.removeEventListener("dragend", end);
+      window.removeEventListener("drop", drop);
+    };
+  }, [stash]);
 
   // ---- rendering ----
 
-  const toReview = sync?.counts.to_review ?? 0;
-  const viewFolder = view.kind === "folder" ? folderOf(view.path) : undefined;
-  const title = view.kind === "sync" ? "Sync with iBroadcast" : view.kind === "settings" ? "Settings"
-    : view.kind === "youtube" ? "Stash Buttons on YouTube" : viewFolder ? viewFolder.name : "All Music";
-  const songsView = view.kind === "all" || view.kind === "folder";
-  const reviewHere = [...reviews.keys()].filter((id) => visible.some((s) => s.id === id)).length;
+  const card = (item: Item) => editing?.key === item.key ? (
+    <RecordEditor key={`${item.key}-edit-${editing.error ?? ""}`} item={item} editing={editing} aliases={aliases}
+      albums={albums} artists={artists} account={account} act={act}
+      onSave={saveRecord} onCancel={() => setEditing(null)} />
+  ) : (
+    <RecordCard key={item.key} item={item} selected={selected.has(item.key)} cursor={cursor === item.key} vanishing={vanishing.has(item.key)}
+      wave={item.song ? waves[String(item.song.id)] : undefined} account={account} act={act} />
+  );
+
+  const renderEntry = (entry: Entry) => {
+    if (entry.type === "item") return card(entry.item);
+    if (openStacks.has(entry.key)) {
+      return (
+        <div key={entry.key} className="band" style={{ "--c": entry.items[0].color } as React.CSSProperties}>
+          <div className="band-head">
+            <span className="art small">{STACK}</span>
+            <span className="band-name">{entry.label}</span>
+            <span className="count">{plural(entry.items.length, entry.folder ? "video" : "song")}</span>
+            <Button className="band-close" aria-label="Close" onPress={() => toggleStack(entry.key)}>{CHEVUP}</Button>
+          </div>
+          <div className="grid inner">{entry.items.map(card)}</div>
+        </div>
+      );
+    }
+    return <StackCard key={entry.key} entry={entry} cursor={cursor === entry.key} act={act} />;
+  };
+
+  const ready = !!library?.available && items.length > 0;
 
   return (
     <div className="app">
-      <aside className="sidebar">
-        <div className="drag" data-tauri-drag-region />
-        <div className="section">Library</div>
-        <SideItem icon="♫" label="All Music" count={songs.length} on={view.kind === "all"} onPress={() => setView({ kind: "all" })} />
-        <div className="section">Folders</div>
-        {folders.map((f) => (
-          <SideItem key={f.path} icon={f.audio_default ? "★" : f.video_default ? "▶" : "▢"} label={f.name}
-            sub={!f.exists ? "Can't be found" : undefined}
-            title={f.display}
-            count={f.exists ? songs.filter((s) => s.folder === f.path).length : undefined}
-            dim={!f.exists} on={view.kind === "folder" && view.path === f.path}
-            onPress={() => setView({ kind: "folder", path: f.path })}
-            onMore={(x, y) => setMenu({ x, y, folder: f })} />
-        ))}
-        <SideItem icon="+" label="Add Folder…" add onPress={addFolder} />
-        <div className="section">iBroadcast</div>
-        <SideItem icon="⟳" label="Sync" on={view.kind === "sync"} badge={toReview ? String(toReview) : undefined} warn
-          onPress={() => { setView({ kind: "sync" }); loadSync(); }} />
-        <div className="section">Magpie</div>
-        <SideItem icon="⤓" label="Stash Buttons" on={view.kind === "youtube"} onPress={() => setView({ kind: "youtube" })} />
-        <SideItem icon="⚙" label="Settings" on={view.kind === "settings"} onPress={() => setView({ kind: "settings" })} />
-      </aside>
+      <header className="toolbar" data-tauri-drag-region>
+        <div className="lights-space" data-tauri-drag-region />
+        <div className="center">
+          <span className="stash-twin" aria-hidden />
+          <SearchBar inputRef={searchRef} text={text} onText={setText} tokens={tokens} onTokens={setTokens}
+            sort={sort} onSort={setSort} items={items} folders={folders} account={account}
+            showConnect={!!ib && account !== "connected"} onConnect={connect} />
+          <Button className="stash" aria-label="Stash" onPress={() => setStashOpen(true)}>{PLUS}</Button>
+        </div>
+        <div className="spacer" data-tauri-drag-region />
+        <div className="cap glass">
+          <Button className={`ib${stacksOn ? " on" : ""}`} aria-label="Album Stacks" aria-pressed={stacksOn}
+            onPress={() => setStacksOn((on) => !on)}>{STACK}</Button>
+          <Button className="ib" aria-label="Settings" onPress={() => setSettingsOpen("top")}>{GEAR}</Button>
+        </div>
+      </header>
 
-      <main className="content">
-        <header className="toolbar" data-tauri-drag-region>
-          <h1 data-tauri-drag-region>{title}</h1>
-          {songsView && (
-            <SearchField aria-label="Search songs" value={search} onChange={setSearch} className="search">
-              <Input ref={searchRef} placeholder={`Search ${plural(visible.length, "song")}`} />
-            </SearchField>
-          )}
-          {view.kind === "sync" && <Button className="btn" onPress={() => loadSync()}>Check Now</Button>}
-          {songsView && (
-            <Button className="icon-btn" aria-label={inspector ? "Hide Details" : "Show Details"} onPress={() => setInspector((v) => !v)}>ⓘ</Button>
-          )}
-        </header>
-
-        {starting && (
-          <div className="notice" role="status">
-            {now - (startingSince ?? now) < STARTING_TOO_LONG_MS
-              ? <><span className="spinner" aria-hidden /><span>{library ? "Reconnecting to Magpie…" : "Starting Magpie…"}</span></>
-              : <><span>Magpie couldn't start. If this keeps happening, quit Magpie from the menu bar and open it again.</span>
-                <Button className="btn" onPress={() => { setStartingSince(Date.now()); loadLibrary(); }}>Try Again</Button></>}
-          </div>
-        )}
-
-        {notice && <NoticeBar notice={notice} onDismiss={() => setNotice(null)} />}
-
-        {ib && account !== "connected" && !starting && view.kind !== "settings" && (
-          <div className="banner" role="note">
-            <span>{account === "needs_permission"
-              ? "Magpie needs your permission to rename and delete songs in iBroadcast."
-              : "Connect iBroadcast to back up new songs and keep their names the same in both places."}</span>
-            <Button className="btn primary" onPress={connect}>
-              {account === "needs_permission" ? "Allow in iBroadcast…" : "Connect iBroadcast…"}
-            </Button>
-          </div>
-        )}
-
-        {!library && starting && <div className="empty starting"><span className="spinner" aria-hidden /> Starting Magpie…</div>}
-
-        {library && !library.available && songsView && (
-          <div className="empty">{library.reason} <Button className="btn" onPress={() => loadLibrary()}>Try Again</Button></div>
-        )}
-
-        {view.kind === "sync" && (
-          <SyncPane sync={sync} error={syncError} pending={pending} busy={syncBusy} showNumbers={showNumbers} folders={folders}
-            onNumbers={(on) => { setShowNumbers(on); loadSync(on); }}
-            onAction={(action, ids) => action === "delete" ? askDelete(ids) : applyIds(action, ids)}
-            onDeleteRemote={deleteRemote} onLocate={locateFolder} onConnect={connect} onRetry={() => loadSync()} />
-        )}
-
-        {view.kind === "settings" && (
-          <SettingsPane account={account} onConnect={connect} onNotice={setNotice} onFail={fail}
-            onDisconnected={(state) => { setIb(state); refresh(); }} />
-        )}
-
-        {view.kind === "youtube" && <YouTubePane />}
-
-        {songsView && library?.available && (
-          <div className="body">
-            <div className="table-wrap">
-              {viewFolder && !viewFolder.exists ? (
-                <div className="empty">
-                  <p>“{viewFolder.name}” can't be found. It may have been moved or renamed, or it's on a drive that isn't connected.</p>
-                  <Button className="btn primary" onPress={() => locateFolder(viewFolder)}>Locate Folder…</Button>{" "}
-                  {!viewFolder.audio_default && !viewFolder.video_default &&
-                    <Button className="btn" onPress={() => folderAction("remove", viewFolder)}>Remove from List…</Button>}
-                </div>
-              ) : visible.length === 0 ? (
-                <div className="empty">
-                  {search ? <><p>No songs match “{search}”.</p><Button className="btn" onPress={() => setSearch("")}>Clear Search</Button></>
-                    : library.scanning ? <p><span className="spinner" aria-hidden /> Looking for songs…</p>
-                    : <>
-                      <p>No songs {viewFolder ? `in “${viewFolder.name}”` : ""} yet. Click Stash under any YouTube video to save it here, or add a folder that already has music.</p>
-                      <Button className="btn" onPress={addFolder}>Add Folder…</Button>{" "}
-                      <Button className="btn" onPress={() => setView({ kind: "youtube" })}>Set Up Stash Buttons…</Button>
-                    </>}
-                </div>
-              ) : (
-                <Table aria-label={title} className="songs" selectionMode="multiple" selectionBehavior="replace"
-                  selectedKeys={selection} onSelectionChange={setSelection}
-                  sortDescriptor={sort} onSortChange={setSort}
-                  onRowAction={(key) => { const s = byId.get(Number(key)); if (s && !s.missing) setEditing({ id: s.id, draft: s.name, error: "" }); }}>
-                  <TableHeader>
-                    <Column id="name" isRowHeader allowsSorting>Name</Column>
-                    <Column id="album" allowsSorting>Album</Column>
-                    {view.kind === "all" && <Column id="folder" allowsSorting>Folder</Column>}
-                    <Column id="status" allowsSorting>iBroadcast</Column>
-                  </TableHeader>
-                  <TableBody items={visible}>
-                    {(song) => (
-                      <Row id={song.id} className={song.missing ? "row missing" : "row"}>
-                        <Cell>
-                          {editing?.id === song.id
-                            ? <RenameField key={`${song.id}-${editing.error}`} start={editing.draft} error={editing.error} aliases={aliases}
-                                onDone={(name) => rename(song, name)} onCancel={() => setEditing(null)} />
-                            : song.name}
-                        </Cell>
-                        <Cell>{song.album}</Cell>
-                        {view.kind === "all" ? <Cell>{folderOf(song.folder)?.name ?? ""}</Cell> : null}
-                        <Cell><Status {...status(song)} /></Cell>
-                      </Row>
-                    )}
-                  </TableBody>
-                </Table>
-              )}
-            </div>
-            {inspector && (
-              <Inspector song={selected} count={selectedIds.length} review={selected ? reviews.get(selected.id) : undefined}
-                folder={selected ? folderOf(selected.folder) : undefined} status={selected ? status(selected) : undefined}
-                onRename={() => selected && setEditing({ id: selected.id, draft: selected.name, error: "" })}
-                onDelete={() => askDelete(selectedIds)} onFinder={() => selected && showInFinder(selected)}
-                onApply={(action) => selected && (action === "delete" ? askDelete([selected.id]) : applyIds(action, [selected.id]))}
-                onFix={(action) => fixFor(action)} />
+      <main className={`scroll${dropping ? " dropping" : ""}`} onClick={onGridClick} onDoubleClick={onGridDoubleClick} onPointerDown={onPointerDown}>
+        {starting && !library && (
+          <div className="empty"><span className="spin" aria-hidden />
+            {now - (startingSince ?? now) > STARTING_TOO_LONG_MS && (
+              <p>Magpie couldn't start. <Button className="link" onPress={() => { setStartingSince(Date.now()); loadLibrary(); }}>Try Again</Button></p>
             )}
           </div>
         )}
-
-        {songsView && library?.available && (
-          <footer className="statusbar">
-            {plural(visible.length, "song")}
-            {account === "connected" ? ` · ${visible.filter((s) => s.pair_state === "paired").length.toLocaleString()} in iBroadcast` : ""}
-            {reviewHere ? ` · ${reviewHere.toLocaleString()} to review` : ""}
-            {library.scanning ? " · looking for new songs…" : ""}
-          </footer>
+        {library && !library.available && <div className="empty"><p>{library.reason}</p><Button className="btn" onPress={() => loadLibrary()}>Try Again</Button></div>}
+        {library?.available && items.length === 0 && !dropping && (
+          <div className="empty">
+            {library.scanning ? <span className="spin" aria-hidden /> : <Button className="btn primary" onPress={() => setStashOpen(true)}>Stash</Button>}
+          </div>
+        )}
+        {(ready || dropping) && (
+          <div className="grid" ref={gridRef} role="list" aria-label="Library">
+            {dropping && <div className="rec ghost" aria-hidden>{PLUS}</div>}
+            {entries.map(renderEntry)}
+          </div>
         )}
       </main>
+      <div ref={holdLayer} className="hold-layer" aria-hidden />
+      <div ref={dustLayer} className="dust-layer" aria-hidden />
 
-      {menu && <FolderMenu menu={menu} onClose={() => setMenu(null)} onAction={folderAction} />}
+      {notice && (
+        <div className={`toast glass ${notice.tone}`} role="status">
+          {notice.tone === "info" ? <span className="ok">✓</span> : <span className={`ic ${notice.tone === "error" ? "crit" : "warn"}`}>{notice.tone === "error" ? "✕" : "!"}</span>}
+          <span className="toast-text">{notice.text}</span>
+          {notice.actions?.map((a) => (
+            <Button key={a.label} className={`act${a.primary ? " pri" : ""}`} onPress={() => { setNotice(null); a.run(); }}>{a.label}</Button>
+          ))}
+          <Button className="x" aria-label="Dismiss" onPress={() => setNotice(null)}>✕</Button>
+        </div>
+      )}
+
+      {settingsOpen && (
+        <SettingsDialog open section={settingsOpen} onClose={() => setSettingsOpen(null)} account={account}
+          folders={folders} onFolders={(f) => { setFolders(f); setTimeout(loadLibrary, 1500); }}
+          onConnect={connect} onDisconnected={(state) => { setIb(state); refresh(); }}
+          onSettings={() => loadSync()} onFail={fail} onNotice={(t) => setNotice({ text: t, tone: "info" })} />
+      )}
 
       <ModalOverlay isOpen={connectOpen} onOpenChange={setConnectOpen} isDismissable className="overlay">
-        <Modal className="alert">
-          <Dialog className="alert-dialog" aria-label="Connect iBroadcast">
+        <Modal className="sheet alert">
+          <Dialog className="sheet-dialog" aria-label="Connect iBroadcast">
             {({ close }) => (
               <>
-                <div className="app-icon">♫</div>
                 <Heading slot="title">Approve Magpie in iBroadcast</Heading>
                 {ib?.message && !ib.connecting ? <p>{ib.message}</p> : (
                   <>
-                    <p>Your browser is showing iBroadcast’s approval page. Sign in if it asks, then choose Approve.</p>
-                    {ib?.code && <p>If the page asks for a code, enter <b className="code-text">{ib.code}</b></p>}
-                    <p className="muted"><span className="spinner" aria-hidden /> Waiting for your approval…</p>
+                    {ib?.code && <p>Code: <b className="code-text">{ib.code}</b></p>}
+                    <p className="muted"><span className="spin" aria-hidden /> Waiting…</p>
                   </>
                 )}
-                <div className="alert-buttons">
+                <div className="sheet-buttons">
                   <Button className="btn" onPress={close}>Cancel</Button>
                   {ib?.message && !ib.connecting
                     ? <Button className="btn primary" onPress={connect}>Try Again</Button>
-                    : <Button className="btn primary" isDisabled={!ib?.url} onPress={() => ib?.url && openInBrowser(ib.url)}>Open the Page Again</Button>}
+                    : <Button className="btn primary" isDisabled={!ib?.url} onPress={() => ib?.url && openInBrowser(ib.url)}>Open Page</Button>}
                 </div>
               </>
             )}
@@ -631,22 +923,20 @@ export default function App() {
       </ModalOverlay>
 
       <ModalOverlay isOpen={!!confirm} onOpenChange={(open) => !open && setConfirm(null)} isDismissable className="overlay">
-        <Modal className="alert">
-          <Dialog role="alertdialog" className="alert-dialog">
+        <Modal className="sheet alert">
+          <Dialog role="alertdialog" className="sheet-dialog">
             {({ close }) => (
               <>
-                <div className="app-icon">♫</div>
                 <Heading slot="title">{confirm?.title}</Heading>
-                <p>{confirm?.body}</p>
                 {confirm?.list && (
                   <ul className="names">
                     {confirm.list.slice(0, 5).map((n) => <li key={n}>{n}</li>)}
-                    {confirm.list.length > 5 && <li className="muted">and {plural(confirm.list.length - 5, "more", "more")}</li>}
+                    {confirm.list.length > 5 && <li className="muted">+{confirm.list.length - 5}</li>}
                   </ul>
                 )}
-                <div className="alert-buttons">
+                <div className="sheet-buttons">
                   <Button className="btn" autoFocus onPress={close}>Cancel</Button>
-                  <Button className="btn primary" onPress={() => { const job = confirm; close(); job?.run(); }}>{confirm?.button}</Button>
+                  <Button className="btn danger" onPress={() => { const job = confirm; close(); job?.run(); }}>{confirm?.button}</Button>
                 </div>
               </>
             )}
@@ -657,429 +947,540 @@ export default function App() {
   );
 }
 
-// ---- status ----
-
-type StatusView = { kind: "good" | "warn" | "crit" | "busy" | "none"; label: string; detail?: string };
-
-function statusOf(song: Song, reviews: Map<number, Review>, pending: Map<number, string>, account: Account): StatusView {
-  const working = { uploading: BUSY.upload, sending: BUSY.send, deleting: BUSY.delete } as Record<string, string>;
-  const busy = pending.get(song.id) ?? working[song.ib_state] ?? null;
-  if (busy) return { kind: "busy", label: busy };
-  if (song.missing && song.ib_state === "failed") return { kind: "crit", label: "Still in iBroadcast", detail: song.ib_message };
-  if (song.missing) return { kind: "crit", label: "Missing", detail: "The file isn't in its folder anymore." };
-  if (song.ib_state === "failed") {
-    return { kind: "crit", label: song.pair_state === "paired" ? "Rename not sent to iBroadcast" : "Not backed up", detail: song.ib_message };
+function linkIn(data: DataTransfer): string | null {
+  const listed = data.getData("text/uri-list").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+  const candidate = listed[0] || data.getData("text/plain").trim().split("\n")[0]?.trim() || "";
+  try {
+    const url = new URL(candidate);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.toString() : null;
+  } catch {
+    return null;
   }
-  if (song.ib_state === "unverified") {
-    return { kind: "warn", label: song.ib_action === "none" ? "Album not changed in iBroadcast" : "Waiting for iBroadcast", detail: song.ib_message };
-  }
-  if (account === "needs_permission") return { kind: "none", label: "Needs permission" };
-  if (account !== "connected") return { kind: "none", label: "iBroadcast not connected" };
-  if (song.pair_state !== "paired") return { kind: "none", label: "Not in iBroadcast" };
-  const review = reviews.get(song.id);
-  if (review) return { kind: "warn", label: GROUPS.find((g) => g.key === review.group)?.short ?? "Review" };
-  return { kind: "good", label: "In iBroadcast" };
 }
 
-function Status({ kind, label }: StatusView) {
-  const icon = { good: "✓", warn: "!", crit: "✕", none: "○", busy: "" }[kind];
-  return (
-    <span className={`status ${kind}`}>
-      {kind === "busy" ? <span className="spinner" aria-hidden /> : <i aria-hidden>{icon}</i>}
-      {label}
-    </span>
-  );
+// ---- the search field: words, tokens, the panel and the sort ----
+
+function tokenIcon(field: TokenField, value: string) {
+  if (field === "problem") return <span className={`ic ${value === "mismatch" ? "warn" : "crit"}`}>{value === "mismatch" ? "!" : "✕"}</span>;
+  if (field === "kind") return value === "video" ? PLAY : NOTE;
+  if (field === "album") return STACK;
+  if (field === "artist") return PERSON;
+  if (field === "folder") return FOLDER;
+  if (field === "length") return CLOCK;
+  return FAV;
 }
 
-/** One plain sentence for an action's per-song results. */
-function summarize(action: string, results: Record<string, { ok?: boolean; started?: boolean; error?: string; action?: string }>,
-  ids: number[], byId: Map<number, Song>, retry: (ids: number[]) => void, fixFor: (a: string, r?: () => void) => Act[],
-  renameSong: (id: number) => void): Notice {
-  const entries = Object.entries(results);
-  const bad = entries.filter(([, r]) => r.ok === false);
-  const good = entries.length - bad.length;
-  const done: Record<string, (n: number) => string> = {
-    fix_tags: (n) => `Updated the details of ${plural(n, "song")}.`,
-    use_ibroadcast_name: (n) => `Renamed ${plural(n, "song")} to match iBroadcast.`,
-    send: (n) => `Renamed ${plural(n, "song")} in iBroadcast.`,
-    send_track_numbers: (n) => `Sent the track numbers of ${plural(n, "song")} to iBroadcast.`,
-    upload: (n) => `Backing up ${plural(n, "song")}. Each one shows “In iBroadcast” once iBroadcast lists it; this can take a few minutes.`,
+function SearchBar({ inputRef, text, onText, tokens, onTokens, sort, onSort, items, folders, account, showConnect, onConnect }: {
+  inputRef: React.RefObject<HTMLInputElement | null>; text: string; onText: (t: string) => void;
+  tokens: Token[]; onTokens: React.Dispatch<React.SetStateAction<Token[]>>;
+  sort: Sort; onSort: (s: Sort) => void; items: Item[]; folders: Folder[]; account: Account;
+  showConnect: boolean; onConnect: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [hi, setHi] = useState(0);
+  const wrap = useRef<HTMLDivElement>(null);
+  const suggestions = useMemo(() => suggestionsFor(text, items, folders, tokens), [text, items, folders, tokens]);
+  useEffect(() => setHi(0), [text]);
+
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: PointerEvent) => { if (!wrap.current?.contains(e.target as Node)) setOpen(false); };
+    window.addEventListener("pointerdown", away, true);
+    return () => window.removeEventListener("pointerdown", away, true);
+  }, [open]);
+
+  const counts = useMemo(() => {
+    const c = { mismatch: 0, failed: 0, missing: 0, audio: 0, video: 0, troubled: 0 };
+    for (const i of items) {
+      const found = issuesOf(i);
+      for (const x of found) c[x]++;
+      if (found.length) c.troubled++;
+      c[i.kind]++;
+    }
+    return c;
+  }, [items]);
+
+  const has = (field: TokenField, value: string) => tokens.some((t) => sameToken(t, { field, value }));
+  const add = (field: TokenField, value: string) => {
+    onTokens((ts) => (ts.some((t) => sameToken(t, { field, value })) ? ts : [...ts, { field, value, not: false }]));
+    onText("");
+    inputRef.current?.focus();
   };
-  const head = (done[action] ?? ((n: number) => `Done for ${plural(n, "song")}.`))(good || ids.length);
-  if (!bad.length) return { tone: "info", text: head };
-  const [firstId, firstResult] = bad[0];
-  const first = byId.get(Number(firstId));
-  const reason = firstResult.error ? ` ${firstResult.error}` : "";
-  const before = good ? head + " " : "";
-  if (firstResult.action === "none") {
-    return { tone: "warn", text: `${before}“${first?.name}”: ${firstResult.error ?? ""}` };
-  }
-  const actions = firstResult.action === "rename_again"
-    ? [{ label: "Rename…", run: () => renameSong(Number(firstId)), primary: true }]
-    : firstResult.action === "connect_ibroadcast" ? fixFor("connect_ibroadcast")
-    : [{ label: "Try Again", run: () => retry(bad.map(([id]) => Number(id))), primary: true }];
-  return {
-    tone: "warn",
-    text: `${before}${bad.length === 1 ? `“${first?.name}” wasn't changed.` : `${plural(bad.length, "song")} weren't changed.`}${reason}`,
-    actions,
+  const toggle = (field: TokenField, value: string) => {
+    onTokens((ts) => (ts.some((t) => sameToken(t, { field, value }))
+      ? ts.filter((t) => !sameToken(t, { field, value }))
+      : [...ts, { field, value, not: false }]));
+    inputRef.current?.focus();
   };
-}
+  const flip = (index: number) => onTokens((ts) => ts.map((t, i) => (i === index ? { ...t, not: !t.not } : t)));
+  const remove = (index: number) => { onTokens((ts) => ts.filter((_, i) => i !== index)); inputRef.current?.focus(); };
 
-// ---- pieces ----
+  const onKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "ArrowDown" && suggestions.length) { e.preventDefault(); setOpen(true); setHi((h) => Math.min(h + 1, suggestions.length - 1)); }
+    else if (e.key === "ArrowUp" && suggestions.length) { e.preventDefault(); setHi((h) => Math.max(h - 1, 0)); }
+    else if (e.key === "Enter") {
+      e.preventDefault();
+      const s = suggestions[hi];
+      if (text.trim() && s && open) add(s.field, s.value);
+      else setOpen(false);
+    }
+    else if (e.key === "Backspace" && !text && tokens.length) onTokens((ts) => ts.slice(0, -1));
+    else if (e.key === "Escape") {
+      e.preventDefault();
+      if (text) onText("");
+      else { setOpen(false); inputRef.current?.blur(); }
+    }
+  };
 
-function NoticeBar({ notice, onDismiss }: { notice: Notice; onDismiss: () => void }) {
-  return (
-    <div className={`notice ${notice.tone}`} role="status">
-      <span className="notice-text">{notice.text}</span>
-      <span className="notice-actions">
-        {notice.actions?.map((a) => (
-          <Button key={a.label} className={`btn${a.primary ? " primary" : ""}`} onPress={() => { onDismiss(); a.run(); }}>{a.label}</Button>
-        ))}
-        <Button className="link" onPress={onDismiss}>Dismiss</Button>
-      </span>
-    </div>
+  const sorted = sort.key !== DEFAULT_SORT.key || sort.desc !== DEFAULT_SORT.desc;
+  const sortLabel = SORT_KEYS.find((s) => s.key === sort.key)?.label ?? "";
+  const severe = counts.failed > 0 || counts.missing > 0;
+  const focus = () => { inputRef.current?.focus(); setOpen(true); };
+  const keep = (e: React.MouseEvent) => e.preventDefault();
+
+  const row = (key: string, icon: React.ReactNode, label: string, count: number | null, on: boolean, run: () => void, highlighted = false, onHover?: () => void) => (
+    <button key={key} className={`o${highlighted ? " hi" : ""}${count === 0 ? " dim" : ""}`} onMouseDown={keep} onClick={run} onMouseEnter={onHover}>
+      {icon}<span className="grow">{label}</span>{on && <span className="ck">✓</span>}{count !== null && <span className="n">{count.toLocaleString()}</span>}
+    </button>
   );
-}
 
-function SideItem(props: {
-  icon: string; label: string; sub?: string; count?: number; on?: boolean; dim?: boolean; add?: boolean; warn?: boolean;
-  badge?: string; title?: string; onPress: () => void; onMore?: (x: number, y: number) => void;
-}) {
-  return (
-    <div className={`side-row${props.on ? " on" : ""}`}
-      onContextMenu={props.onMore ? (e) => { e.preventDefault(); props.onMore!(e.clientX, e.clientY); } : undefined}>
-      <Button className={`side-item${props.on ? " on" : ""}${props.dim ? " dim" : ""}${props.add ? " add" : ""}`}
-        onPress={props.onPress} aria-label={props.label}>
-        <span className="side-icon">{props.icon}</span>
-        <span className="side-text" title={props.title}>
-          <span className="side-label">{props.label}</span>
-          {props.sub && <span className="side-sub">{props.sub}</span>}
-        </span>
-        {props.badge ? <span className={`badge${props.warn ? " warn" : ""}`}>{props.badge}</span>
-          : props.count !== undefined ? <span className="count">{props.count.toLocaleString()}</span> : null}
-      </Button>
-      {props.onMore && (
-        <Button className="more" aria-label={`${props.label} options`}
-          onPress={(e) => { const r = (e.target as HTMLElement).getBoundingClientRect(); props.onMore!(r.left, r.bottom); }}>…</Button>
-      )}
-    </div>
-  );
-}
-
-function RenameField({ start, error, aliases, onDone, onCancel }: {
-  start: string; error: string; aliases: Record<string, string>; onDone: (name: string) => void; onCancel: () => void;
-}) {
-  const [value, setValue] = useState(start);
-  const clean = cleanName(value);
-  const meaning = parseName(clean, aliases);
-  return (
-    <span className="rename">
-      <input autoFocus value={value} aria-label="New name"
-        onFocus={(e) => e.currentTarget.select()}
-        onChange={(e) => setValue(e.currentTarget.value)}
-        onKeyDown={(e) => {
-          e.stopPropagation();
-          if (e.key === "Enter") onDone(value);
-          if (e.key === "Escape") onCancel();
-        }}
-        onBlur={() => !error && onDone(value)} />
-      {error ? <span className="hint error">{error}</span> : (
-        <span className="hint">
-          {clean !== value.trim() && <>Will be saved as “{clean}”. </>}
-          {meaning.album
-            ? <>Album: {meaning.album}{meaning.shortcut ? ` (“${meaning.shortcut}” files under ${meaning.album})` : ""} — the part before the first “_”</>
-            : <>No album: add “Album_” in front to file it under one</>}
-        </span>
-      )}
-    </span>
-  );
-}
-
-function Inspector({ song, count, review, folder, status, onRename, onDelete, onFinder, onApply, onFix }: {
-  song: Song | null; count: number; review?: Review; folder?: Folder; status?: StatusView;
-  onRename: () => void; onDelete: () => void; onFinder: () => void; onApply: (action: string) => void; onFix: (action: string) => Act[];
-}) {
-  if (!song) {
-    return (
-      <aside className="inspector">
-        {count > 1 ? (
-          <>
-            <h2>{plural(count, "song")} selected</h2>
-            <Button className="btn" onPress={onDelete}>Delete…</Button>
-          </>
-        ) : <p className="muted">Select a song to see where it is and how it stands in iBroadcast.</p>}
-      </aside>
+  let panel: React.ReactNode = null;
+  if (open && text.trim()) {
+    if (suggestions.length) {
+      panel = suggestions.map((s, i) => (
+        <Fragment key={`${s.field}:${s.value}`}>
+          {(i === 0 || suggestions[i - 1].section !== s.section) && <div className="h">{s.section}</div>}
+          {row(`${s.field}:${s.value}`, tokenIcon(s.field, s.value), tokenLabel(s), s.count, false,
+            () => add(s.field, s.value), i === hi, () => setHi(i))}
+        </Fragment>
+      ));
+    }
+  } else if (open) {
+    const problems = ISSUES.filter((p) => counts[p.issue] > 0);
+    panel = (
+      <>
+        {problems.length > 0 && <div className="h">Problems</div>}
+        {problems.map((p) => row(p.issue, tokenIcon("problem", p.issue), p.label, counts[p.issue], has("problem", p.issue), () => toggle("problem", p.issue)))}
+        {showConnect && row("connect", FAV, account === "needs_permission" ? "Allow iBroadcast…" : "Connect iBroadcast…", null, false, () => { setOpen(false); onConnect(); })}
+        {(problems.length > 0 || showConnect) && <hr />}
+        <div className="h">Show</div>
+        {row("audio", NOTE, "Songs", counts.audio, has("kind", "audio"), () => toggle("kind", "audio"))}
+        {row("video", PLAY, "Videos", counts.video, has("kind", "video"), () => toggle("kind", "video"))}
+        <hr />
+        <div className="h">Sort</div>
+        <div className="sortrow">
+          {SORT_KEYS.map((s) => (
+            <button key={s.key} className={sort.key === s.key ? "on" : ""} onMouseDown={keep}
+              onClick={() => onSort({ key: s.key, desc: sort.key === s.key ? sort.desc : false })}>{s.label}</button>
+          ))}
+          <button className="dir" aria-label={sort.desc ? "Descending" : "Ascending"} onMouseDown={keep}
+            onClick={() => onSort({ ...sort, desc: !sort.desc })}>{sort.desc ? "↓" : "↑"}</button>
+        </div>
+      </>
     );
   }
-  const group = review && GROUPS.find((g) => g.key === review.group);
-  const entry = review?.entry as SyncEntry | undefined;
-  const fix = song.ib_state === "failed" || song.ib_state === "unverified"
-    ? (song.ib_action === "send" || (song.ib_action === "retry" && !song.missing)
-      ? [{ label: "Send to iBroadcast Again", run: () => onApply("send"), primary: true }]
-      : song.ib_action === "retry" && song.missing ? [{ label: "Delete from iBroadcast Again…", run: () => onApply("delete"), primary: true }]
-      : song.ib_action === "upload" ? [{ label: "Upload", run: () => onApply("upload"), primary: true }]
-      : onFix(song.ib_action))
-    : [];
-  const why = song.missing ? "The file isn't in its folder anymore." : "";
+
   return (
-    <aside className="inspector">
-      <h2>{song.name}</h2>
-      <dl>
-        <dt>Title</dt><dd>{song.title}</dd>
-        <dt>Album</dt><dd>{song.album || "No album"}</dd>
-        <dt>Folder</dt><dd title={folder?.display}>{folder?.name ?? ""}</dd>
-        <dt>iBroadcast</dt><dd>{status && <Status {...status} />}</dd>
-      </dl>
-      {status?.detail && <div className="note">{status.detail}</div>}
-      {fix.map((a) => <Button key={a.label} className="btn primary" onPress={a.run}>{a.label}</Button>)}
-      {group && !fix.length && (
-        <div className="note">
-          <b>{group.title}.</b>{" "}
-          {entry?.remote ? <>iBroadcast has “{entry.remote.title}” in the album “{entry.remote.album || "no album"}”. </> : null}
-          {group.note}
+    <div ref={wrap} className="searchwrap">
+      <div className={`cap glass search${open ? " focus" : ""}`}
+        onMouseDown={(e) => { if ((e.target as HTMLElement).closest("button, input")) return; e.preventDefault(); focus(); }}>
+        {SEARCH}
+        <div className="toks">
+          {tokens.map((t, i) => (
+            <span key={`${t.field}:${t.value}`} className={`tok${t.not ? " not" : ""}`}>
+              <button className="tok-label" onMouseDown={keep} onClick={() => flip(i)}>
+                {tokenIcon(t.field, t.value)}{t.not && <span className="ne">≠</span>}{tokenLabel(t)}
+              </button>
+              <button className="tok-x" aria-label="Remove" onMouseDown={keep} onClick={() => remove(i)}>✕</button>
+            </span>
+          ))}
+          <input ref={inputRef} value={text} placeholder={tokens.length ? "" : "Search"} aria-label="Search"
+            spellCheck={false} autoCorrect="off"
+            onChange={(e) => { onText(e.currentTarget.value); setOpen(true); }}
+            onFocus={() => setOpen(true)} onKeyDown={onKey} />
         </div>
-      )}
-      {group && !fix.length && !group.destructive && (
-        <Button className="btn primary" onPress={() => onApply(group.action)}>{group.button}</Button>
-      )}
-      <div className="buttons">
-        <Button className="btn" onPress={onRename} isDisabled={song.missing} aria-description={why}>Rename</Button>
-        <Button className="btn" onPress={onFinder} isDisabled={song.missing} aria-description={why}>Show in Finder</Button>
-        <Button className="btn" onPress={onDelete}>
-          {song.missing ? (song.pair_state === "paired" ? "Delete from iBroadcast…" : "Remove from List…") : "Delete…"}
-        </Button>
-      </div>
-      {song.missing && <p className="muted small">{why} If you moved it, add the folder it's in now.</p>}
-    </aside>
-  );
-}
-
-function SyncPane({ sync, error, pending, busy, showNumbers, folders, onNumbers, onAction, onDeleteRemote, onLocate, onConnect, onRetry }: {
-  sync: SyncView | null; error: ApiError | null; pending: Map<number, string>; busy: boolean; showNumbers: boolean; folders: Folder[];
-  onNumbers: (on: boolean) => void; onAction: (action: string, ids: number[]) => void; onDeleteRemote: (entries: RemoteOnly[]) => void;
-  onLocate: (f: Folder) => void; onConnect: () => void; onRetry: () => void;
-}) {
-  const [picked, setPicked] = useState<Record<string, Set<string>>>({});
-  if (error) {
-    return (
-      <div className="empty">
-        <p>{error.action === "connect_ibroadcast" ? "Connect iBroadcast to compare your music with it." : error.message}</p>
-        {error.action === "connect_ibroadcast"
-          ? <Button className="btn primary" onPress={onConnect}>Connect iBroadcast…</Button>
-          : <Button className="btn" onPress={onRetry}>Try Again</Button>}
-      </div>
-    );
-  }
-  if (!sync) return <div className="empty"><span className="spinner" aria-hidden /> Comparing with iBroadcast…</div>;
-  const c = sync.counts;
-  const missingFolders = folders.filter((f) => !f.exists);
-  const open = GROUPS.filter((g) => (sync.groups[g.key] as unknown[]).length);
-  const keyOf = (g: GroupKey, e: SyncEntry | RemoteOnly | Song) =>
-    g === "only_in_ibroadcast" ? `t${(e as RemoteOnly).ib_track_id}` : String((e as Song).id);
-  const chosen = (g: (typeof GROUPS)[number], entries: (SyncEntry | RemoteOnly | Song)[]) =>
-    picked[g.key] ?? new Set(g.destructive ? [] : entries.map((e) => keyOf(g.key, e)));
-  return (
-    <div className="sync">
-      <div className="tiles">
-        <div className="tile"><div className="value">{c.matching.toLocaleString()}</div><div className="label"><Status kind="good" label="The same in both places" /></div></div>
-        <div className="tile"><div className="value">{c.to_review.toLocaleString()}</div><div className="label"><Status kind={c.to_review ? "warn" : "good"} label="To review" /></div></div>
-        <div className="tile">
-          <div className="value">{c.track_numbers_only.toLocaleString()}</div>
-          <div className="label">Differ only in track number</div>
-          <Switch className="switch" isSelected={showNumbers} onChange={onNumbers}><span className="track" /> Show them</Switch>
-        </div>
-      </div>
-      {missingFolders.map((f) => (
-        <div key={f.path} className="banner">
-          <span>The folder “{f.name}” can't be found. It may have been moved or renamed, or it's on a drive that isn't connected. Its songs show as missing until Magpie finds it.</span>
-          <Button className="btn primary" onPress={() => onLocate(f)}>Locate Folder…</Button>
-        </div>
-      ))}
-      {open.length === 0 && <div className="empty">This Mac and iBroadcast match.</div>}
-      {open.map((g) => {
-        const all = sync.groups[g.key] as (SyncEntry | RemoteOnly | Song)[];
-        const entries = g.key === "missing"
-          ? all.filter((e) => !missingFolders.some((f) => f.path === (e as Song).folder)) : all;
-        if (!entries.length) return null;
-        const sel = chosen(g, entries);
-        const ids = entries.filter((e) => sel.has(keyOf(g.key, e)));
-        const working = busy || entries.some((e) => "id" in e && pending.has((e as Song).id));
-        const toggle = (k: string) => setPicked((p) => {
-          const n = new Set(sel); n.has(k) ? n.delete(k) : n.add(k); return { ...p, [g.key]: n };
-        });
-        const run = () => g.key === "only_in_ibroadcast"
-          ? onDeleteRemote(ids as RemoteOnly[])
-          : onAction(g.action, (ids as Song[]).filter((s) => g.key !== "missing" || s.pair_state === "paired").map((s) => s.id));
-        return (
-          <section key={g.key} className="group">
-            <div className="group-head">
-              <h3>{g.title} · {entries.length.toLocaleString()}</h3>
-              <Button className={`btn${g.destructive ? "" : " primary"}`} isDisabled={working || !ids.length} onPress={run}>
-                {working ? "Working…" : g.destructive ? g.button : `${g.button}${ids.length !== entries.length ? ` (${ids.length.toLocaleString()})` : ""}`}
-              </Button>
-            </div>
-            <p className="muted">{g.note}</p>
-            <div className="diff">
-              <div className="h" /><div className="h">Song</div><div className="h">On this Mac</div><div className="h">In iBroadcast</div>
-              {entries.map((e) => {
-                const k = keyOf(g.key, e);
-                return <DiffRow key={k} entry={e} group={g.key} checked={sel.has(k)} onToggle={() => toggle(k)} />;
-              })}
-            </div>
-          </section>
-        );
-      })}
-    </div>
-  );
-}
-
-function DiffRow({ entry, group, checked, onToggle }: {
-  entry: SyncEntry | RemoteOnly | Song; group: GroupKey; checked: boolean; onToggle: () => void;
-}) {
-  const both = (side: { title: string; album: string }) => `${side.title} · ${side.album || "(no album)"}`;
-  const box = <div><Checkbox className="check" isSelected={checked} onChange={onToggle} aria-label="Include"><span className="box" /></Checkbox></div>;
-  if (group === "only_in_ibroadcast") {
-    const r = entry as RemoteOnly;
-    return <>{box}<div>{r.remote.title}</div><div className="muted">Not on this Mac</div><div>{both(r.remote)}</div></>;
-  }
-  const s = entry as SyncEntry;
-  if (group === "missing") {
-    return <>{box}<div>{s.name}</div><div className="muted">Missing</div><div>{s.pair_state === "paired" ? "In iBroadcast" : "Not in iBroadcast"}</div></>;
-  }
-  if (group === "not_in_ibroadcast") {
-    return <>{box}<div>{s.name}</div><div>{s.album || "(no album)"}</div><div className="muted">Not in iBroadcast</div></>;
-  }
-  const mac = group === "tags_out_of_date" ? s.tags : s.local;
-  const macOld = group === "tags_out_of_date" || group === "renamed_in_ibroadcast";
-  return (
-    <>
-      {box}
-      <div>{s.name}</div>
-      <div className={macOld ? "old" : ""}>{both(mac)}</div>
-      <div className={group === "changed_on_mac" ? "old" : ""}>{both(s.remote)}</div>
-    </>
-  );
-}
-
-function FolderMenu({ menu, onClose, onAction }: {
-  menu: { x: number; y: number; folder: Folder }; onClose: () => void; onAction: (key: string, folder: Folder) => void;
-}) {
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const away = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) onClose(); };
-    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("mousedown", away);
-    window.addEventListener("keydown", esc);
-    return () => { window.removeEventListener("mousedown", away); window.removeEventListener("keydown", esc); };
-  }, [onClose]);
-  const f = menu.folder;
-  const isDefault = f.audio_default || f.video_default;
-  return (
-    <div ref={ref} className="context-menu" style={{ left: menu.x, top: menu.y }}>
-      <Menu aria-label={`${f.name} folder`} autoFocus="first" onAction={(key) => onAction(String(key), f)}
-        disabledKeys={[...(f.audio_default ? ["audio"] : []), ...(f.video_default ? ["video"] : []), ...(isDefault ? ["remove"] : []),
-          ...(f.exists ? ["locate"] : ["audio", "video", "finder"])]}>
-        {!f.exists && <MenuItem id="locate">Locate Folder…</MenuItem>}
-        <MenuItem id="audio">{f.audio_default ? "✓ Audio downloads go here" : "Use for Audio Downloads"}</MenuItem>
-        <MenuItem id="video">{f.video_default ? "✓ Video downloads go here" : "Use for Video Downloads"}</MenuItem>
-        <Separator />
-        <MenuItem id="finder">Show in Finder</MenuItem>
-        <Separator />
-        <MenuItem id="remove">{isDefault ? "Remove from List (choose another download folder first)" : "Remove from List…"}</MenuItem>
-      </Menu>
-    </div>
-  );
-}
-
-function SettingsPane({ account, onConnect, onNotice, onFail, onDisconnected }: {
-  account: Account; onConnect: () => void; onNotice: (n: Notice) => void; onFail: (e: unknown) => void;
-  onDisconnected: (state: IBroadcastState) => void;
-}) {
-  const [settings, setSettings] = useState<Settings | null>(null);
-  const [login, setLogin] = useState<boolean | null>(null);
-  const [rows, setRows] = useState<[string, string][]>([]);
-  useEffect(() => {
-    api.settings().then((s) => { setSettings(s); setRows(Object.entries(s.album_aliases)); }).catch(onFail);
-    startAtLogin().then(setLogin).catch(() => setLogin(null));
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  const save = async (changes: Partial<Settings>) => {
-    try { setSettings(await api.saveSettings(changes)); } catch (e) { onFail(e); }
-  };
-  const saveRows = (next: [string, string][]) => {
-    setRows(next);
-    save({ album_aliases: Object.fromEntries(next.filter(([k, v]) => k.trim() && v.trim())) });
-  };
-  if (!settings) return <div className="empty"><span className="spinner" aria-hidden /> Loading…</div>;
-  return (
-    <div className="settings">
-      <section>
-        <h3>iBroadcast</h3>
-        <p>{account === "connected" ? "Connected. New songs are backed up, and renames and deletes happen in both places."
-          : account === "needs_permission" ? "Connected, but Magpie needs your permission to rename and delete songs in iBroadcast."
-          : "Not connected."}</p>
-        {account !== "connected" && <Button className="btn primary" onPress={onConnect}>{account === "needs_permission" ? "Allow in iBroadcast…" : "Connect iBroadcast…"}</Button>}
-        {account !== "not_connected" && (
-          <Button className="btn" onPress={async () => {
-            try { onDisconnected(await api.disconnect()); onNotice({ tone: "info", text: "Disconnected from iBroadcast. Nothing in iBroadcast was changed." }); }
-            catch (e) { onFail(e); }
-          }}>Disconnect</Button>
+        {sorted && <button className="sorted-by" onMouseDown={keep} onClick={focus}>{sortLabel} {sort.desc ? "↓" : "↑"}</button>}
+        {!open && counts.troubled > 0 && (
+          <button className="issues" aria-label="Problems" onMouseDown={keep} onClick={focus}>
+            <span className={`ic ${severe ? "crit" : "warn"}`}>{severe ? "✕" : "!"}</span>{counts.troubled.toLocaleString()}
+          </button>
         )}
-        <Switch className="switch" isSelected={settings.ibroadcast_upload} onChange={(on) => save({ ibroadcast_upload: on })}>
-          <span className="track" /> Back up new songs to iBroadcast
-        </Switch>
-      </section>
-      <section>
-        <h3>Song names</h3>
-        <Switch className="switch" isSelected={settings.tag_from_filename} onChange={(on) => save({ tag_from_filename: on })}>
-          <span className="track" /> Fill in each song's title and album from its name
-        </Switch>
-        <p className="muted">A name like “Album_Song title” files the song under that album, in Music and in iBroadcast.</p>
-        <h4>Album shortcuts</h4>
-        <p className="muted">Names that start with the first word are filed under the second album.</p>
-        <div className="aliases">
-          {rows.map(([k, v], i) => (
-            <div key={i} className="alias-row">
-              <input aria-label="Name starts with" value={k} onChange={(e) => { const n = [...rows]; n[i] = [e.currentTarget.value, v]; setRows(n); }} onBlur={() => saveRows(rows)} />
-              <span>files under</span>
-              <input aria-label="Album" value={v} onChange={(e) => { const n = [...rows]; n[i] = [k, e.currentTarget.value]; setRows(n); }} onBlur={() => saveRows(rows)} />
-              <Button className="link" onPress={() => saveRows(rows.filter((_, j) => j !== i))}>Remove</Button>
+      </div>
+      {panel && <div className="menu panel glass">{panel}</div>}
+    </div>
+  );
+}
+
+// ---- records ----
+
+type Actions = {
+  download: (item: Item) => void;
+  retry: (item: Item) => void;
+  fixTags: (item: Item) => void;
+  locate: (path: string) => void;
+  remove: (item: Item) => void;
+  ib: (item: Item, action: string) => void;
+  backUp: (items: Item[]) => void;
+  connect: () => void;
+  reveal: (path: string) => void;
+  folders: Folder[];
+  targets: (item: Item) => Item[];
+  moveTo: (items: Item[], folder: string | null) => void;
+};
+
+const Waveform = memo(function Waveform({ data }: { data: string }) {
+  const { d, width } = useMemo(() => {
+    const bars = data.split(",").map(Number);
+    const path = bars.map((v, i) => {
+      const h = Math.max(2, (v / 100) * 40);
+      return `M${i * 3} ${((40 - h) / 2).toFixed(1)}h2v${h.toFixed(1)}h-2z`;
+    }).join("");
+    return { d: path, width: bars.length * 3 };
+  }, [data]);
+  return <div className="wave" aria-hidden><svg viewBox={`0 0 ${width} 40`} preserveAspectRatio="none"><path d={d} /></svg></div>;
+});
+
+const folderColor = (item: Item) => (item.mac.k === "folder" ? placeColor(item.mac.color) : "var(--gray)");
+
+const recordColor = (item: Item) => item.color || folderColor(item);
+
+const RecordCard = memo(function RecordCard({ item, selected, cursor, vanishing, wave, account, act }: {
+  item: Item; selected: boolean; cursor: boolean; vanishing: boolean; wave?: string; account: Account; act: Actions;
+}) {
+  const running = item.progress !== undefined;
+  const cls = ["rec", selected && "sel", cursor && !selected && "cursor", running && "prog", vanishing && "vanish",
+    !running && (item.ib.k === "busy" || item.mac.k === "busy") && "syncing",
+    item.mac.k === "failed" && "fail", item.mac.k === "missing" && "dim"].filter(Boolean).join(" ");
+  const style = { "--c": recordColor(item), ...(running ? { "--p": `${item.progress}%` } : {}) } as React.CSSProperties;
+  return (
+    <div className={cls} data-key={item.key} role="listitem" aria-selected={selected} style={style}>
+      <div className="body">
+        {wave && item.mac.k === "folder" && <Waveform data={wave} />}
+        <div className="top">
+          <span className="art">{item.kind === "video" ? PLAY : NOTE}</span>
+          <div className="lines">
+            <span className="v title" data-field="name">{breakAfter(item.name, "_")}</span>
+            {item.kind === "audio" && <>
+              <span className="v sub" data-field="artist">{item.artist || <span className="dim-text">—</span>}</span>
+              <span className="v sub" data-field="album">{item.album || <span className="dim-text">—</span>}</span>
+            </>}
+          </div>
+        </div>
+      </div>
+      <div className="foot">
+        <div className="where"><MacStatus item={item} act={act} /></div>
+        <div className="state">
+          <IbStatus item={item} account={account} act={act} />
+          <span className="len">{item.lengthText ?? formatLength(item.length)}</span>
+        </div>
+      </div>
+    </div>
+  );
+});
+
+function StackCard({ entry, cursor, act }: { entry: Extract<Entry, { type: "stack" }>; cursor: boolean; act: Actions }) {
+  const list = entry.items;
+  const dirs = [...new Set(list.map((i) => i.dir).filter(Boolean))];
+  const first = list[0].mac;
+  const sameFolder = list.every((i) => i.mac.k === "folder" && first.k === "folder" && i.mac.color === first.color);
+  const place = sameFolder && first.k === "folder" ? placeColor(first.color) : "var(--gray)";
+  const color = list[0].color;
+  const total = list.reduce((t, i) => t + (i.length || 0), 0);
+  const failed = list.filter((i) => i.ib.k === "failed").length;
+  const mismatched = list.filter((i) => i.ib.k === "mismatch" || i.ib.k === "warn").length;
+  const missing = list.filter((i) => i.mac.k === "missing").length;
+  const unsaved = list.filter((i) => i.ib.k === "backup");
+  const ib = failed ? <span className="cell crit">{FAV}<span className="ic crit">✕</span>{failed}</span>
+    : mismatched ? <span className="cell warn">{FAV}<span className="ic warn">!</span>{mismatched}</span>
+    : list.some((i) => i.ib.k === "busy") ? <span className="cell">{FAV}<span className="spin" aria-hidden /></span>
+    : unsaved.length ? <Button className="cell act" onPress={() => act.backUp(unsaved)}>{FAV}Back Up</Button>
+    : list.every((i) => i.ib.k === "none") ? null
+    : <span className="cell">{FAV}<span className="ic good">✓</span></span>;
+  return (
+    <div className="stackwrap" data-key={entry.key} role="listitem" style={{ "--c": color } as React.CSSProperties}>
+      <div className="layer" /><div className="layer l1" />
+      <div className={`rec stack${cursor ? " cursor" : ""}`}>
+        <div className="top">
+          <span className="art">{STACK}</span>
+          <div className="lines">
+            <span className="v title">{breakAfter(entry.label, "_")}</span>
+            <span className="count">{plural(list.length, entry.folder ? "video" : "song")}</span>
+          </div>
+        </div>
+        <div className="foot">
+          {dirs.map((dir) => (
+            <div key={dir} className="where">
+              <LocationMenu dir={dir} color={place} reveal={dir} targets={() => list.filter((i) => i.dir === dir)} act={act} />
             </div>
           ))}
-          <Button className="btn" onPress={() => setRows([...rows, ["", ""]])}>Add Shortcut</Button>
+          {missing > 0 && <div className="where"><span className="cell crit"><span className="ic crit">✕</span>{missing}</span></div>}
+          <div className="state">{ib ?? <span />}<span className="len">{formatLength(total)}</span></div>
         </div>
-      </section>
-      {login !== null && (
-        <section>
-          <h3>Magpie</h3>
-          <Switch className="switch" isSelected={login} onChange={async (on) => { await setStartAtLogin(on); setLogin(on); }}>
-            <span className="track" /> Open Magpie when you log in
-          </Switch>
-          <p className="muted">The Stash buttons on YouTube only work while Magpie is open. It stays in the menu bar when you close its window.</p>
-        </section>
-      )}
+      </div>
     </div>
   );
 }
 
-function YouTubePane() {
+/** The album is the part of the name before the first underscore, so
+ * changing one changes the other. */
+function RecordEditor({ item, editing, aliases, albums, artists, account, act, onSave, onCancel }: {
+  item: Item; editing: Editing; aliases: Record<string, string>; albums: { name: string; count: number }[];
+  artists: { name: string; count: number }[]; account: Account; act: Actions;
+  onSave: (item: Item, draft: Draft) => void; onCancel: () => void;
+}) {
+  const song = item.song!;
+  const startName = editing.start ?? item.name;
+  const [name, setName] = useState(startName);
+  const [album, setAlbum] = useState(() => nameParts(startName, aliases, song.album).album);
+  const [artist, setArtist] = useState(item.artist);
+  const [folder, setFolder] = useState(item.dir);
+  const ref = useRef<HTMLDivElement>(null);
+  const done = useRef(false);
+  const draft = useRef<Draft>({ name, artist, folder });
+  draft.current = { name, artist, folder };
+
+  const finish = useCallback((save: boolean) => {
+    if (done.current) return;
+    done.current = true;
+    if (save) onSave(item, draft.current); else onCancel();
+  }, [item, onSave, onCancel]);
+
+  useEffect(() => {
+    const away = (e: PointerEvent) => {
+      const target = e.target as HTMLElement;
+      if (ref.current?.contains(target) || target.closest?.(".pop")) return;
+      finish(true);
+    };
+    window.addEventListener("pointerdown", away, true);
+    return () => window.removeEventListener("pointerdown", away, true);
+  }, [finish]);
+
+  const onKey = (e: React.KeyboardEvent) => {
+    e.stopPropagation();
+    if (e.key === "Escape") { e.preventDefault(); finish(false); }
+  };
+  const place = (e: React.FocusEvent<HTMLInputElement>) => {
+    const input = e.currentTarget;
+    if (editing.typed && editing.focus === "name") input.setSelectionRange(input.value.length, input.value.length);
+    else input.select();
+  };
+  const pick = async () => {
+    const picked = await pickFolder(item.name);
+    if (picked) setFolder(picked);
+  };
+
   return (
-    <div className="settings">
-      <section>
-        <h3>Add the Stash button to YouTube</h3>
-        <p>Magpie puts a Stash button under every YouTube video. One click saves the song to your Music folder and backs it up to iBroadcast.</p>
-        <ol className="steps">
-          <li>
-            <p>Your browser needs the free Tampermonkey extension, which lets Magpie add its button.</p>
-            <Button className="btn" onPress={() => openInBrowser("https://www.tampermonkey.net/")}>Get Tampermonkey</Button>
-          </li>
-          <li>
-            <p>Add the Stash buttons. Tampermonkey shows a page with an Install button; choose Install.</p>
-            <Button className="btn primary" onPress={() => openInBrowser(`${SERVER}/magpie.user.js`)}>Add Stash Buttons</Button>
-          </li>
-          <li><p>Open any YouTube video. The Stash button is next to Share.</p></li>
-        </ol>
-        <p className="muted">The buttons work while Magpie is open. Magpie stays in the menu bar when you close this window.</p>
-      </section>
+    <div ref={ref} className="rec editing" data-key={item.key} role="listitem" onKeyDown={onKey}
+      style={{ "--c": recordColor(item) } as React.CSSProperties}>
+      <div className="form">
+        <span className="art">{item.kind === "video" ? PLAY : NOTE}</span>
+        <div className="name-field">
+          <input className="field title-f" aria-label="Name" value={name} autoFocus={editing.focus === "name"} onFocus={place}
+            spellCheck={false}
+            onChange={(e) => { const v = e.currentTarget.value; setName(v); if (item.kind === "audio") setAlbum(nameParts(v, aliases, song.album).album); }}
+            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); finish(true); } }} />
+          {editing.error && <span className="edit-error">{editing.error}</span>}
+        </div>
+        {item.kind === "audio" && <>
+          <label>Artist</label>
+          <FieldCombo label="Artist" value={artist} start={item.artist} options={artists} autoFocus={editing.focus === "artist"}
+            onChange={setArtist} onEnter={() => finish(true)} onFocus={place} />
+          <label>Album</label>
+          <FieldCombo label="Album" value={album} start={item.album} options={albums} autoFocus={editing.focus === "album"}
+            onChange={(v) => { setAlbum(v); setName((n) => withAlbum(n, v, aliases)); }} onEnter={() => finish(true)} onFocus={place} />
+        </>}
+        <label>Folder</label>
+        <Button className="field picker" onPress={pick}>
+          <span className="dot" style={{ background: folderColor(item) }} /><span className="p">{breakAfter(folder, "/")}</span>{FOLDER}
+        </Button>
+      </div>
+      <div className="foot">
+        <div className="state"><IbStatus item={item} account={account} act={act} /><span className="len">{formatLength(item.length)}</span></div>
+      </div>
     </div>
+  );
+}
+
+function FieldCombo({ label, value, start, options, autoFocus, onChange, onEnter, onFocus }: {
+  label: string; value: string; start: string; options: { name: string; count: number }[]; autoFocus: boolean;
+  onChange: (v: string) => void; onEnter: () => void; onFocus: (e: React.FocusEvent<HTMLInputElement>) => void;
+}) {
+  const { startsWith, contains } = useFilter({ sensitivity: "base" });
+  const suggestions = value.trim() && value !== start
+    ? [...options.filter((o) => startsWith(o.name, value)), ...options.filter((o) => !startsWith(o.name, value) && contains(o.name, value))]
+      .filter((o) => o.name !== value).slice(0, 8)
+    : [];
+  return (
+    <ComboBox aria-label={label} inputValue={value} onInputChange={onChange} allowsCustomValue menuTrigger="input"
+      items={suggestions} onSelectionChange={(k) => { if (k != null) onChange(String(k)); }}>
+      <Input className="field" autoFocus={autoFocus} onFocus={onFocus} spellCheck={false}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.currentTarget.getAttribute("aria-activedescendant")) { e.preventDefault(); onEnter(); }
+        }} />
+      <Popover className="pop glass suggest" placement="bottom start" offset={4}>
+        <ListBox className="suggest-list">
+          {(o: { name: string; count: number }) => (
+            <ListBoxItem id={o.name} textValue={o.name} className="mi">
+              <span className="grow">{o.name}</span><span className="n">{o.count}</span>
+            </ListBoxItem>
+          )}
+        </ListBox>
+      </Popover>
+    </ComboBox>
+  );
+}
+
+function CellPopover({ trigger, triggerClass, children }: { trigger: React.ReactNode; triggerClass: string; children: (close: () => void) => React.ReactNode }) {
+  return (
+    <DialogTrigger>
+      <Button className={`cell ${triggerClass}`}>{trigger}</Button>
+      <Popover className="pop glass detail" placement="bottom start" offset={4}>
+        <Dialog className="detail-dialog" aria-label="Details">{({ close }) => <>{children(close)}</>}</Dialog>
+      </Popover>
+    </DialogTrigger>
+  );
+}
+
+function MacStatus({ item, act }: { item: Item; act: Actions }) {
+  const m = item.mac;
+  if (m.k === "folder") {
+    const dir = item.dir || m.folder?.path || "";
+    if (!dir) return <span />;
+    if (!item.song || item.song.missing) {
+      return <span className="where-btn still"><span className="fold" style={{ color: placeColor(m.color) }}>{FOLDER}</span><span className="p">{breakAfter(dir, "/")}</span></span>;
+    }
+    return <LocationMenu dir={dir} color={placeColor(m.color)} reveal={item.song.path} targets={() => act.targets(item)} act={act} />;
+  }
+  if (m.k === "busy") return <span className="cell"><span className="spin" aria-hidden /></span>;
+  if (m.k === "download") return <Button className="cell act" onPress={() => act.download(item)}>Download</Button>;
+  if (m.k === "missing") {
+    return (
+      <CellPopover triggerClass="crit" trigger={<><span className="ic crit">✕</span>Missing</>}>
+        {(close) => (
+          <>
+            <h4><span className="ic crit">✕</span>{item.name}</h4>
+            <div className="btns">
+              {m.folderGone && item.song && <Button className="btn primary" onPress={() => { close(); act.locate(item.song!.folder); }}>Locate Folder…</Button>}
+              <Button className="btn" onPress={() => { close(); act.remove(item); }}>Delete…</Button>
+            </div>
+          </>
+        )}
+      </CellPopover>
+    );
+  }
+  if (m.k === "mismatch") {
+    return (
+      <CellPopover triggerClass="warn" trigger={<><span className="ic warn">!</span>Mismatch</>}>
+        {(close) => (
+          <>
+            <h4><span className="ic warn">!</span>{item.name}</h4>
+            <div className="cmp">
+              <span className="k">Name</span><span>{m.entry.local.title} · {m.entry.local.album || "—"}</span>
+              <span className="k">Details</span><span>{m.entry.tags.title} · {m.entry.tags.album || "—"}</span>
+            </div>
+            <div className="btns"><Button className="btn primary" onPress={() => { close(); act.fixTags(item); }}>Use Name</Button></div>
+          </>
+        )}
+      </CellPopover>
+    );
+  }
+  if (m.k === "failed") {
+    return (
+      <CellPopover triggerClass="crit" trigger={<><span className="ic crit">✕</span>Failed</>}>
+        {(close) => (
+          <>
+            <h4><span className="ic crit">✕</span>{item.name}</h4>
+            {m.error && <p className="detail-text">{m.error}</p>}
+            <div className="btns"><Button className="btn primary" onPress={() => { close(); act.retry(item); }}>Try Again</Button></div>
+          </>
+        )}
+      </CellPopover>
+    );
+  }
+  return <span />;
+}
+
+function LocationMenu({ dir, color, reveal: shown, targets, act }: {
+  dir: string; color: string; reveal: string; targets: () => Item[]; act: Actions;
+}) {
+  const choose = (key: React.Key) => {
+    const k = String(key);
+    if (k === "finder") act.reveal(shown);
+    else if (k === "choose") act.moveTo(targets(), null);
+    else act.moveTo(targets(), k.slice(3));
+  };
+  return (
+    <MenuTrigger>
+      <Button className="where-btn">
+        <span className="fold" style={{ color }}>{FOLDER}</span>
+        <span className="p">{breakAfter(dir, "/")}</span>
+        <span className="chev" aria-hidden>⌄</span>
+      </Button>
+      <Popover className="pop glass where-pop" placement="bottom start" offset={6}>
+        <Menu className="where-menu" aria-label="Location" onAction={choose}>
+          <MenuItem id="finder" className="mi">Show in Finder</MenuItem>
+          <MenuSection className="where-section">
+            <Header className="h">Move to</Header>
+            {act.folders.filter((f) => f.exists).map((f) => (
+              <MenuItem key={f.path} id={`to:${f.path}`} textValue={f.path} className="mi">
+                <span className="ck">{f.path === dir ? "✓" : ""}</span><span className="grow">{f.path}</span>
+              </MenuItem>
+            ))}
+          </MenuSection>
+          <MenuItem id="choose" className="mi">Choose Folder…</MenuItem>
+        </Menu>
+      </Popover>
+    </MenuTrigger>
+  );
+}
+
+function IbStatus({ item, account, act }: { item: Item; account: Account; act: Actions }) {
+  const c = item.ib;
+  if (c.k === "none") return null;
+  if (c.k === "ok") return <span className="cell" aria-label="In iBroadcast">{FAV}<span className="ic good">✓</span></span>;
+  if (c.k === "busy") return <span className="cell">{FAV}<span className="spin" aria-hidden /></span>;
+  if (c.k === "backup") return <Button className="cell act" onPress={() => act.ib(item, "upload")}>{FAV}Back Up</Button>;
+  if (c.k === "mismatch") {
+    const e = c.entry;
+    const numbers = c.group === "track_numbers";
+    return (
+      <CellPopover triggerClass="warn" trigger={<>{FAV}<span className="ic warn">!</span>Mismatch</>}>
+        {(close) => (
+          <>
+            <h4><span className="ic warn">!</span>{item.name}</h4>
+            <div className="cmp">
+              <span className="k">This Mac</span>
+              <span>{numbers ? `Track ${e.local_track ?? 0}` : `${e.local.title} · ${e.local.album || "—"}`}</span>
+              <span className="k">{FAV}iBroadcast</span>
+              <span>{numbers ? `Track ${e.remote_track ?? 0}` : `${e.remote.title} · ${e.remote.album || "—"}`}</span>
+            </div>
+            <div className="btns">
+              <Button className="btn primary" onPress={() => { close(); act.ib(item, numbers ? "send_track_numbers" : "send"); }}>Use This Mac's</Button>
+              {!numbers && <Button className="btn" onPress={() => { close(); act.ib(item, "use_ibroadcast_name"); }}>Use iBroadcast's</Button>}
+            </div>
+          </>
+        )}
+      </CellPopover>
+    );
+  }
+  const failed = c.k === "failed";
+  const message = c.message;
+  const action = failed ? c.action : "none";
+  const fix = action === "connect_ibroadcast" ? { label: account === "needs_permission" ? "Allow…" : "Connect…", run: act.connect }
+    : action === "send" || (action === "retry" && item.song?.pair_state === "paired" && !item.song.missing) ? { label: "Send Again", run: () => act.ib(item, "send") }
+    : action === "retry" && item.song?.missing ? { label: "Delete Again", run: () => act.ib(item, "delete") }
+    : action === "upload" || action === "retry" ? { label: "Back Up", run: () => act.ib(item, "upload") }
+    : null;
+  return (
+    <CellPopover triggerClass={failed ? "crit" : "warn"}
+      trigger={failed ? <>{FAV}<span className="ic crit">✕</span>Failed</> : <>{FAV}<span className="ic warn">!</span>Mismatch</>}>
+      {(close) => (
+        <>
+          <h4><span className={`ic ${failed ? "crit" : "warn"}`}>{failed ? "✕" : "!"}</span>{item.name}</h4>
+          {message && <p className="detail-text">{message}</p>}
+          {fix && <div className="btns"><Button className="btn primary" onPress={() => { close(); fix.run(); }}>{fix.label}</Button></div>}
+        </>
+      )}
+    </CellPopover>
   );
 }
