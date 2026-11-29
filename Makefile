@@ -2,13 +2,12 @@ SERVER      := $(CURDIR)/magpie_server.py
 MAGPIE_LOG  := $(HOME)/Library/Logs/Magpie/magpie.log
 DATA_DIR    := $(HOME)/Library/Application Support/Magpie
 # Magpie's own Python, with the packages in requirements.txt. The server runs
-# on it; `make deps` creates it from the newest Python 3.11+ on this Mac.
+# on it.
 VENV        := $(DATA_DIR)/venv
 VENV_PY     := $(VENV)/bin/python
 BASE_PY     := $(firstword $(foreach p,python3.13 python3.12 python3.11,$(shell command -v $(p) 2>/dev/null)))
-# The desktop app. It keeps the server running on 127.0.0.1:7865 and starts
-# at login. server-command.json makes it run the server from this checkout,
-# so a Python edit takes effect on `make restart`.
+# server-command.json makes the app run the server from this checkout, so a
+# Python edit takes effect on `make restart`.
 APP_BUILT   := $(CURDIR)/desktop/src-tauri/target/release/bundle/macos/Magpie.app
 APP         := /Applications/Magpie.app
 SERVER_CMD  := $(DATA_DIR)/server-command.json

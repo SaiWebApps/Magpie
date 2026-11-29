@@ -183,7 +183,6 @@ def fetch(source, cache_dir, log=lambda m: None):
 
 
 def unpack(source, archive, dest):
-    """Write the executable from the downloaded archive to dest."""
     tmp = Path(str(dest) + ".tmp")
     if source.kind == "gzip":
         with gzip.open(archive, "rb") as src, open(tmp, "wb") as out:
@@ -228,7 +227,6 @@ def missing(bin_dir=None, key=None):
 
 
 def install(bin_dir=None, cache_dir=None, log=lambda m: None, progress=lambda tool, n, total: None):
-    """Install every missing or outdated tool. Returns {tool: path}."""
     bin_dir = Path(bin_dir or magpie_paths.DIRS.bin)
     cache_dir = Path(cache_dir or magpie_paths.DIRS.cache / "downloads")
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -286,8 +284,7 @@ def check(bin_dir=None):
 
 
 def verify_all(cache_dir, log=print):
-    """Download every platform's files, check each checksum, and confirm each
-    archive member exists. Proves the manifest without needing every OS."""
+    """Proves the manifest without needing every OS."""
     seen = {}
     for key, tools in sorted(MANIFEST.items()):
         for tool, source in tools.items():

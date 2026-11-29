@@ -16,8 +16,7 @@ uses the local, not roaming, profile: the job database and the bundled tools
 belong to this machine. Linux takes an XDG variable only when it holds an
 absolute path, as the XDG Base Directory spec requires.
 
-MAGPIE_HOME, when set, puts every directory under that one folder. Tests use
-it so a run never touches the real files.
+MAGPIE_HOME, when set, puts every directory under that one folder.
 
 Standard library only.
 """
@@ -67,17 +66,12 @@ def _windows_known_folder(folder_id):
 
 
 def _xdg(env, name, fallback):
-    """An XDG base directory: the variable when it is an absolute path,
-    otherwise the spec's default. XDG paths are POSIX paths whatever OS is
-    asking about them."""
+    """XDG paths are POSIX paths whatever OS is asking about them."""
     value = env.get(name, "")
     return Path(value) if value and posixpath.isabs(value) else fallback
 
 
 class Dirs:
-    """The directories for one platform. Construct with Dirs() for this
-    machine; the arguments exist so tests can ask about another OS."""
-
     def __init__(self, platform=None, env=None, home=None):
         self.platform = platform or sys.platform
         env = os.environ if env is None else env
@@ -164,7 +158,6 @@ class Dirs:
         return self._home / default_name
 
     def ensure(self):
-        """Create every directory, private to this user where the OS allows."""
         for path in {self.config, self.data, self.state, self.logs, self.bin, self.cache}:
             path.mkdir(parents=True, exist_ok=True)
             if self.platform != "win32":
@@ -209,9 +202,6 @@ def user_dir(env, home, key):
 # ---------------------------------------------------------------------------
 
 def legacy_moves(dirs):
-    """(old path, new path) for each file the macOS-only Magpie kept in
-    ~/.config. Empty on other platforms, where Magpie never ran before, and
-    for an isolated run (MAGPIE_HOME), which must leave the real files alone."""
     if dirs.platform != "darwin" or dirs.isolated:
         return []
     old = dirs._home / ".config"
@@ -225,13 +215,9 @@ def legacy_moves(dirs):
 
 
 def migrate(dirs, log=lambda m: None):
-    """Move each file from ~/.config to its new place.
-
-    The ~/.config file is the one the running Magpie uses, so it wins: a file
-    already at the new place (left by an older install) is kept beside it as
-    <name>.before-move rather than deleted. Once moved, the ~/.config file is
-    gone, so running this again changes nothing. Returns the (old, new) pairs
-    that were moved."""
+    """The ~/.config file is the one the running Magpie uses, so it wins: a file
+    already at the new place is kept beside it as <name>.before-move rather
+    than deleted."""
     moved = []
     for old, new in legacy_moves(dirs):
         if not old.is_file():
