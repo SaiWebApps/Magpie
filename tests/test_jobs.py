@@ -53,7 +53,7 @@ class Server:
     backup turns iBroadcast backup on in the config; it defaults to on exactly
     when upload_log gives the server a stand-in iBroadcast to talk to."""
 
-    def __init__(self, tmp, delay="0.05", upload_log=None, real=False, tag=False,
+    def __init__(self, tmp, delay="0.05", upload_log=None, real=False,
                  backup=None, env=None):
         self.tmp = Path(tmp)
         self.port = free_port()
@@ -63,7 +63,6 @@ class Server:
                 "audio_dir": str(self.tmp / "audio"),
                 "video_dir": str(self.tmp / "video"),
                 "ibroadcast_upload": bool(upload_log) if backup is None else backup,
-                "tag_from_filename": tag,
             }))
         full_env = dict(os.environ,
                         MAGPIE_HOME=str(self.tmp),
@@ -182,7 +181,6 @@ class ServerTestCase(unittest.TestCase):
         return server.call("POST", "/jobs", body)
 
     def stash(self, server, v, name):
-        """Queue a stash and return every message up to its done."""
         _, job = self.create(server, v, name)
         return server.stream("GET", f"/jobs/{job['id']}/events")
 
@@ -314,15 +312,6 @@ class JobQueueTests(ServerTestCase):
         other = urllib.parse.quote("https://www.youtube.com/watch?v=zzz", safe="")
         self.assertEqual(server.call("GET", "/jobs?url=" + other)[1], {"video": None, "playlist": None})
 
-    def test_old_stash_endpoint_still_streams_to_done(self):
-        server = self.start()
-        messages = server.stream("POST", "/stash", {
-            "url": "https://www.youtube.com/watch?v=legacy", "name": "Legacy", "format": "mp3"})
-        self.assertEqual(messages[-1]["type"], "done")
-        self.assertTrue(messages[-1]["ok"])
-        self.assertIn("downloading", phases(messages))
-        self.assertEqual(self.files("Legacy"), ["Legacy.mp3"])
-
     def test_failure_is_reported_and_saved(self):
         server = self.start()
         _, job = self.create(server, "fail", "Broken")
@@ -343,13 +332,103 @@ class JobQueueTests(ServerTestCase):
         self.assertTrue(messages[-1]["ok"])
         self.assertEqual(messages[-1]["message"], "Saved 3 songs to audio › Mix")
         self.assertEqual(sorted(p.name for p in (self.tmp / "audio" / "Mix").iterdir()),
-                         ["item1.mp3", "item2.mp3", "item3.mp3"])
+                         ["Item 1.mp3", "Item 2.mp3", "Item 3.mp3"])
+
+    def test_stash_without_a_name_takes_the_video_title(self):
+        server = self.start()
+        status, job = self.create(server, "titled", "")
+        self.assertEqual(status, 202)
+        done = server.wait_for(job["id"], lambda j: j["state"] in ("done", "failed"))
+        self.assertEqual(done["state"], "done")
+        self.assertEqual(done["name"], "titled")             # the stand-in's title is the video id
+        self.assertEqual(self.files("titled"), ["titled.mp3"])
+        args = self.argv_log()[-1]
+        self.assertEqual(args[args.index("-o") + 1], str(self.tmp / "audio" / "titled.%(ext)s"))
+
+    def test_playlist_without_a_name_gets_a_job_name(self):
+        server = self.start()
+        _, job = server.call("POST", "/jobs", {
+            "url": "https://www.youtube.com/playlist?list=PLnoname", "name": "",
+            "format": "mp3", "playlist": True})
+        done = server.wait_for(job["id"], lambda j: j["state"] in ("done", "failed"))
+        self.assertEqual((done["state"], done["name"]), ("done", "Playlist"))
+        self.assertTrue((self.tmp / "audio" / "Item 1.mp3").is_file())
+
+    def test_recent_lists_running_and_failed_until_retried(self):
+        server = self.start(delay="0.3")
+        _, failed = self.create(server, "fail", "Broken")
+        server.wait_for(failed["id"], lambda j: j["state"] == "failed")
+        _, running = self.create(server, "slow", "Slow")
+        status, body = server.call("GET", "/jobs/recent")
+        self.assertEqual(status, 200)
+        self.assertEqual([j["id"] for j in body["jobs"]], [failed["id"], running["id"]])
+        _, again = self.create(server, "fail", "Broken")      # Try Again
+        ids = [j["id"] for j in server.call("GET", "/jobs/recent")[1]["jobs"]]
+        self.assertNotIn(failed["id"], ids)
+        self.assertIn(again["id"], ids)
+        self.assertEqual(server.call("GET", "/jobs/recent", auth=False)[0], 401)
 
     def test_jobs_need_the_token(self):
         server = self.start()
         _, job = self.create(server, "auth", "Auth")
         self.assertEqual(server.call("GET", f"/jobs/{job['id']}", auth=False)[0], 401)
         self.assertEqual(server.call("POST", "/jobs", {"url": "x"}, auth=False)[0], 401)
+
+    def test_link_title_names_the_video_or_playlist(self):
+        server = self.start()
+        status, body = server.call("POST", "/link/title", {"url": "https://www.youtube.com/watch?v=abc&list=PLx"})
+        self.assertEqual((status, body), (200, {"title": "abc", "playlist": False}))
+        status, body = server.call("POST", "/link/title", {"url": "https://www.youtube.com/playlist?list=PLx"})
+        self.assertEqual((status, body), (200, {"title": "Playlist PLx", "playlist": True}))
+        status, body = server.call("POST", "/link/title", {"url": "https://www.youtube.com/watch?v=fail"})
+        self.assertEqual((status, body["title"]), (200, ""))
+        self.assertEqual(server.call("POST", "/link/title", {"url": ""})[0], 400)
+        self.assertEqual(server.call("POST", "/link/title", {"url": "x"}, auth=False)[0], 401)
+        args = self.argv_log()[0]
+        self.assertIn("--skip-download", args)
+        self.assertIn("--no-playlist", args)
+
+    def record_job(self, server, v, record, format="mp3"):
+        _, job = server.call("POST", "/jobs", {"url": f"https://www.youtube.com/watch?v={v}", "format": format,
+                                               "playlist": False, "record": record})
+        return job, server.stream("GET", f"/jobs/{job['id']}/events")[-1]
+
+    def test_the_name_rule_names_a_file_from_its_record(self):
+        server = self.start()
+        rule = [{"field": "album"}, {"text": "_"}, {"field": "title"}]
+        self.assertEqual(server.call("POST", "/settings", {"name_rule": rule})[1]["name_rule"], rule)
+        job, done = self.record_job(server, "alb", {"title": "Track One", "album": "My Album"})
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(job["name"], "My Album_Track One")
+        self.assertEqual(self.files("My Album_Track One"), ["My Album_Track One.mp3"])
+        job, done = self.record_job(server, "solo", {"title": "Solo"})
+        self.assertEqual(job["name"], "Solo")
+        status, body = server.call("POST", "/stash/preview", {"format": "mp3", "record": {"title": "Solo", "album": "AC"}})
+        self.assertEqual((status, body["places"]), (200, ["audio/AC_Solo.mp3"]))
+        server.call("POST", "/settings", {"album_folders": True})
+        status, body = server.call("POST", "/stash/preview", {"format": "mp3", "record": {"title": "Solo", "album": "AC"}})
+        self.assertEqual(body["places"], ["audio/AC/AC_Solo.mp3"])
+        self.assertEqual(server.call("POST", "/settings", {"name_rule": [{"text": "_"}]})[1]["name_rule"], rule)
+
+    def test_stash_into_a_folder_inside_a_library_folder(self):
+        server = self.start()
+        inside = self.tmp / "audio" / "Soundtracks"
+        inside.mkdir(parents=True)
+        status, job = self.create(server, "inside", "Inside", folder=str(inside))
+        self.assertEqual(status, 202, job)
+        done = server.stream("GET", f"/jobs/{job['id']}/events")[-1]
+        self.assertTrue(done["ok"], done)
+        self.assertTrue((inside / "Inside.mp3").is_file())
+
+    def test_a_folder_chosen_outside_the_library_joins_it(self):
+        server = self.start()
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        status, job = self.create(server, "out", "Out", folder=str(elsewhere))
+        self.assertEqual(status, 202, job)
+        self.assertIn(str(elsewhere), [f["path"] for f in server.call("GET", "/folders")[1]["folders"]])
+        self.assertTrue(server.stream("GET", f"/jobs/{job['id']}/events")[-1]["ok"])
+        self.assertTrue((elsewhere / "Out.mp3").is_file())
 
 
 class IBroadcastConfirmationTests(ServerTestCase):
@@ -459,10 +538,10 @@ class RealDownloadTest(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="magpie-real-"))
         system_path = os.pathsep.join(["/usr/bin", "/bin"]) if sys.platform != "win32" \
             else os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
-        server = Server(tmp, real=True, tag=True, env={"PATH": system_path})
+        server = Server(tmp, real=True, env={"PATH": system_path})
         try:
-            body = {"url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
-                    "name": "MagpieTest_MeAtTheZoo", "format": "mp3"}
+            body = {"url": "https://www.youtube.com/watch?v=jNQXAC9IVRw", "format": "mp3", "playlist": False,
+                    "record": {"title": "MagpieTest_MeAtTheZoo", "album": "MagpieTest"}}
             _, job = server.call("POST", "/jobs", body)
             messages = server.stream("GET", f"/jobs/{job['id']}/events")
             done = messages[-1]

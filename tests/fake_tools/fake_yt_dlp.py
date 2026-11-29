@@ -29,6 +29,17 @@ if log:
 delay = float(os.environ.get("MAGPIE_FAKE_DELAY", "0.05"))
 url = args[args.index("--") + 1] if "--" in args else args[-1]
 
+# A title lookup: one JSON object naming the video (its id) or the playlist.
+if "--dump-single-json" in args:
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    if (query.get("v") or [""])[0] == "fail":
+        print("ERROR: [youtube] fail: Video unavailable", file=sys.stderr, flush=True)
+        sys.exit(1)
+    playlist = "--no-playlist" not in args and query.get("list")
+    title = f"Playlist {query['list'][0]}" if playlist else (query.get("v") or ["video"])[0]
+    print(json.dumps({"title": title}), flush=True)
+    sys.exit(0)
+
 if "--flat-playlist" in args:
     for n in range(1, 4):
         print(json.dumps({"url": f"item{n}", "id": f"item{n}", "title": f"Item {n}"}), flush=True)

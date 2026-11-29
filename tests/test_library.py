@@ -219,6 +219,15 @@ class LibraryServerTests(ServerTestCase):
         server = self.start()
         self.assertEqual(server.call("GET", "/library", auth=False)[0], 401)
 
+    def test_stash_inside_a_library_folder_belongs_to_it(self):
+        server = self.start()
+        inside = self.tmp / "audio" / "Soundtracks"
+        inside.mkdir(parents=True)
+        _, job = self.create(server, "sub", "Sub_Song", folder=str(inside))
+        self.assertTrue(server.stream("GET", f"/jobs/{job['id']}/events")[-1]["ok"])
+        song = [s for s in server.call("GET", "/library")[1]["songs"] if s["name"] == "Sub_Song"][0]
+        self.assertEqual((song["path"], song["folder"]), (str(inside / "Sub_Song.mp3"), str(self.tmp / "audio")))
+
     def test_edit_endpoints_refuse_bad_requests(self):
         server = self.start()
         status, body = server.call("POST", "/library/rename", {"id": 99999, "name": "X"})
@@ -226,6 +235,37 @@ class LibraryServerTests(ServerTestCase):
         self.assertEqual((body["error"], body["action"]), ("That song is no longer in the list.", "refresh"))
         self.assertEqual(server.call("POST", "/library/delete", {"ids": []})[0], 400)
         self.assertEqual(server.call("GET", "/library/sync")[0], 502)   # no iBroadcast login
+
+    def test_move_refuses_what_isnt_a_folder_or_a_song(self):
+        server = self.start()
+        status, body = server.call("POST", "/library/move", {"id": 1, "folder": str(self.tmp / "nowhere")})
+        self.assertEqual((status, body["action"]), (400, "choose_folder"))
+        (self.tmp / "audio").mkdir(exist_ok=True)
+        status, body = server.call("POST", "/library/move", {"id": 99999, "folder": str(self.tmp / "audio")})
+        self.assertEqual((status, body["action"]), (400, "refresh"))
+
+    def test_waveforms_need_the_token_and_list_by_song(self):
+        server = self.start()
+        self.assertEqual(server.call("GET", "/library/waveforms", auth=False)[0], 401)
+        status, body = server.call("GET", "/library/waveforms")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["waveforms"], {})
+        self.assertIsInstance(body["pending"], int)
+
+    def test_moving_into_a_new_folder_adds_it_to_the_list(self):
+        server = self.start(upload_log=self.tmp / "uploads.txt")
+        self.stash(server, "mv", "Mv_Song")
+        song = [s for s in server.call("GET", "/library")[1]["songs"] if s["name"] == "Mv_Song"][0]
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        status, body = server.call("POST", "/library/move", {"id": song["id"], "folder": str(elsewhere)})
+        self.assertEqual(status, 200, body)
+        self.assertEqual((body["song"]["id"], body["song"]["path"], body["previous_folder"]),
+                         (song["id"], str(elsewhere / "Mv_Song.mp3"), str(self.tmp / "audio")))
+        self.assertTrue((elsewhere / "Mv_Song.mp3").is_file())
+        self.assertFalse((self.tmp / "audio" / "Mv_Song.mp3").exists())
+        folders = [f["path"] for f in server.call("GET", "/folders")[1]["folders"]]
+        self.assertIn(str(elsewhere), folders)
 
 
 class FakeIBroadcast:

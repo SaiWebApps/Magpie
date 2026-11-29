@@ -48,6 +48,8 @@ else:
                 "deno": str(fake / "fake_tool.py")}
 
     magpie_server.get_tools = fake_tools
+    # No network: a link's title comes from the stand-in yt-dlp alone.
+    magpie_server.oembed_title = lambda url: ""
 
 upload_log = os.environ.get("MAGPIE_FAKE_UPLOAD_LOG")
 if upload_log:

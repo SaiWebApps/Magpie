@@ -6,7 +6,6 @@ temporary MAGPIE_HOME, so the user's own config.json is never read or written.
 """
 
 import json
-import shutil
 import unittest
 from pathlib import Path
 
@@ -37,7 +36,6 @@ class FolderTests(ServerTestCase):
         """A stash saved into <folder>/<playlist> puts <folder> on the list,
         once, when the list is first filled from the job history."""
         config_path = self.tmp / "config.json"
-        config = json.loads(config_path.read_text()) if config_path.exists() else {}
         first = self.start()
         other = self.tmp / "other"
         other.mkdir()
@@ -95,7 +93,7 @@ class FolderTests(ServerTestCase):
         self.assertEqual(status, 400)
         self.assertEqual(body["error"], "Audio downloads go to “audio”. Choose another folder for audio downloads first.")
 
-    def test_stash_to_an_unlisted_folder_is_refused(self):
+    def test_stash_to_a_missing_folder_is_refused(self):
         server = self.start()
         stray = self.tmp / "stray"
         status, body = self.create(server, "nope", "Nope", folder=str(stray))

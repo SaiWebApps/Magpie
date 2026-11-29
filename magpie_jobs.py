@@ -73,6 +73,9 @@ class JobStore:
         columns = {row["name"] for row in self._db.execute("PRAGMA table_info(jobs)")}
         if "folder" not in columns:
             self._db.execute("ALTER TABLE jobs ADD COLUMN folder TEXT")
+        # NULL: the server plans the stash from its link when it runs.
+        if "record" not in columns:
+            self._db.execute("ALTER TABLE jobs ADD COLUMN record TEXT")
         self._db.commit()
         self._cond = Condition(RLock())
         # id -> every message since the job was (re)queued. Followers hold a
@@ -94,22 +97,24 @@ class JobStore:
             "format": row["format"],
             "playlist": bool(row["playlist"]),
             "folder": row["folder"],
+            "record": json.loads(row["record"]) if row["record"] else None,
             "state": row["state"],
             "message": json.loads(row["message"]),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
 
-    def create(self, url, name, format, playlist, folder=None):
+    def create(self, url, name, format, playlist, folder=None, record=None):
         job_id = secrets.token_hex(8)
         now = time.time()
         first = {"type": "progress", "phase": "queued"}
         with self._cond:
             self._db.execute(
                 "INSERT INTO jobs (id, key, url, name, format, playlist, state, message,"
-                " created_at, updated_at, folder) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " created_at, updated_at, folder, record) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (job_id, job_key(url, playlist), url, name, format, int(bool(playlist)),
-                 QUEUED, json.dumps(first), now, now, folder))
+                 QUEUED, json.dumps(first), now, now, folder,
+                 json.dumps(record) if record is not None else None))
             self._db.commit()
             self._live[job_id] = [first]
         return job_id
@@ -125,7 +130,6 @@ class JobStore:
             self._db.commit()
 
     def add_message(self, job_id, msg):
-        """Record one progress or done message and wake every follower."""
         with self._cond:
             done = msg.get("type") == "done"
             if done:
@@ -188,8 +192,30 @@ class JobStore:
                     found[label] = None
         return found
 
+    def recent(self):
+        """Every unfinished job, and each failed job from the last day that no
+        newer stash of the same video or playlist has replaced. Oldest first."""
+        cutoff = time.time() - REATTACH_WINDOW_SECONDS
+        with self._cond:
+            rows = self._db.execute(
+                "SELECT * FROM jobs WHERE state IN (?, ?) OR (state = ? AND updated_at >= ?) "
+                "ORDER BY created_at", (QUEUED, RUNNING, FAILED, cutoff)).fetchall()
+            newest = {row["key"]: row["created_at"] for row in self._db.execute(
+                "SELECT key, MAX(created_at) AS created_at FROM jobs GROUP BY key")}
+        return [self._public(row) for row in rows
+                if row["state"] != FAILED or row["created_at"] >= newest.get(row["key"], 0)]
+
+    def set_name(self, job_id, name):
+        with self._cond:
+            self._db.execute("UPDATE jobs SET name = ? WHERE id = ?", (name, job_id))
+            self._db.commit()
+
+    def set_record(self, job_id, record):
+        with self._cond:
+            self._db.execute("UPDATE jobs SET record = ? WHERE id = ?", (json.dumps(record), job_id))
+            self._db.commit()
+
     def saved_paths(self):
-        """The path every finished stash reported saving, oldest first."""
         with self._cond:
             rows = self._db.execute(
                 "SELECT message FROM jobs WHERE state = ? ORDER BY created_at", (DONE,)).fetchall()
@@ -201,8 +227,6 @@ class JobStore:
         return paths
 
     def requeue_unfinished(self):
-        """Put jobs left queued or running by a previous run back in the queue.
-        Returns their ids, oldest first."""
         first = {"type": "progress", "phase": "queued"}
         with self._cond:
             rows = self._db.execute(
@@ -219,8 +243,6 @@ class JobStore:
 
 
 class JobRunner:
-    """A fixed pool of worker threads running jobs in the order they arrive."""
-
     def __init__(self, store, run, log=lambda m: None, workers=WORKERS):
         self._store = store
         self._run = run
