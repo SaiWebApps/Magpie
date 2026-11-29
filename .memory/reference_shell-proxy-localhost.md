@@ -21,4 +21,4 @@ deliver it all at once). My early "curl got nothing for 20–60s" observations w
 The user's browser path (Tampermonkey `GM_xmlhttpRequest` → `127.0.0.1`) does NOT traverse this
 proxy — the server log proves browser requests arrive and complete. So **verify streaming/chunked
 behavior in the browser**, not via shell curl. Pure-logic unit checks (framing bytes, parsing)
-and `make status`/health are still fine. Related: [[project_dev_skill]].
+and `make status`/health are still fine.

@@ -1,11 +1,15 @@
-- [Development enforcement system](project_dev_skill.md) — Multi-layer defense: CLAUDE.md rules + PreToolUse hooks + PostToolUse hooks + /retro skill
 - [Shell proxy vs localhost](reference_shell-proxy-localhost.md) — can't trust shell-curl streaming tests against 127.0.0.1; verify in browser
 - [No handoffs](feedback_no-handoffs.md) — Deploy changes yourself: bump @version, restart server, verify health. Never ask user.
-- [iBroadcast library API facts](reference_ibroadcast-library-api.md) — library endpoint works without library scope; size = exact upload bytes; edits keep MD5; why renumbered files go stale
+- [iBroadcast library API facts](reference_ibroadcast-library-api.md) — library mode works with the upload token; size = exact upload bytes; edits keep MD5; update_track edits in place; new albums need create_album
 - [Magpie skill location](project_skill-location.md) — Magpie skills live in /Applications/Magpie/.claude/skills, not ~/.claude-work/skills
-- [Desktop app plan](project_desktop-app-plan.md) — approved 2026-11-15: Tauri + Python sidecar, app replaces LaunchAgent, no Safari, magpie:// fallback
+- [Test approvals](project_test-approvals.md) — YouTube domains allowlisted for the real-download test; GitHub Actions CI on three OSes; don't re-ask
 - [No process residue](feedback_no-process-residue.md) — never write history of my behavior, mistakes, dates, or "used to/now" narration into code or docs
 - [Stop asking permission](feedback_stop-asking-permission.md) — take the actions a task needs (allowlist hosts, CI pushes, deploys) and report after; ask only for real product/design choices
 - [Isolate tests from real files](feedback_isolate-tests-from-real-files.md) — a test run once deleted the user's iBroadcast login; trace move sources too, back up before first run
 - [Never shrink the allowlist](feedback_never-shrink-allowlist.md) — only add to dangerous_allowed_domains.csv, never remove entries; cleanup means temp files, not permissions
-- [Codebase floorplan](reference_floorplan.md) — map at floorplan/ (gitignored); server endpoints and .claude/skills are invisible to its scanner, drawn by hand
+- [Codebase floorplan](reference_floorplan.md) — map at floorplan/ (gitignored); server endpoints are invisible to its scanner, drawn by hand
+- [No command line in UX](feedback_no-command-line-in-ux.md) — no make, paths, logs, ports or jargon in any user-facing text; every problem gets plain words and a button
+- [No extra UI text](feedback_no-extra-ui-text.md) — no keyboard hints, captions, sublabels or notes panels in Magpie UI or mockups
+- [No unrequested changes](feedback_no-unrequested-changes.md) — show data verbatim (full file names); anything beyond the literal ask needs a yes first
+- [Screenshots for debugging](feedback_screenshots-for-debugging.md) — headless screenshots only to debug/verify, not to show off; how to load the live UI headless
+- [Minimal comments](feedback_minimal-comments.md) — comment only a reason the code can't show; no restating docstrings, no history; obey the residue hook without asking

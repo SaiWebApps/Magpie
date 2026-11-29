@@ -17,4 +17,4 @@ Allowed: what the code does and why, stated in the present tense ("The library l
 
 **Why:** the user considers this a recurring problem: anything in the code that is useless to humans, or that records my behavior, thinking or mistakes, is litter. History belongs in git commits and memory, not in files.
 
-**How to apply:** before every Edit/Write, reread new comments and docstrings and cut any dates, "used to", "now", "no longer", "once", "before", incident stories, or references to my own mistakes. Lessons about my own behavior go in memory files like this one, never in the repo. Related: [[project_desktop-app-plan]].
+**How to apply:** before every Edit/Write, reread new comments and docstrings and cut any dates, "used to", "now", "no longer", "once", "before", incident stories, or references to my own mistakes. Lessons about my own behavior go in memory files like this one, never in the repo. Related: [[feedback_minimal-comments]].
