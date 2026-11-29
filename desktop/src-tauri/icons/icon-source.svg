@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fbf5e8"/>
+      <stop offset="1" stop-color="#dfe8f1"/>
+    </linearGradient>
+    <clipPath id="plate"><rect x="100" y="100" width="824" height="824" rx="186"/></clipPath>
+    <filter id="drop" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000" flood-opacity="0.22"/>
+    </filter>
+    <g id="magpie" transform="translate(-205 -394)">
+  <path fill="#111418" d="M96 176 L120 165 C134 150 168 146 184 166 C198 186 214 204 246 218 L388 292 L336 298 L534 342 C548 346 546 366 530 366 L304 322 C288 326 270 332 258 334 L226 382 L240 392 L170 396 L206 380 L234 336 C196 334 166 314 152 280 C138 246 124 210 130 186 Z"/>
+  <path fill="#fff" d="M150 238 C176 226 214 238 238 258 C252 282 252 310 236 326 C206 328 178 314 164 292 C154 274 150 256 150 238 Z"/>
+  <path fill="#111418" d="M168 252 C196 244 236 252 270 268 L338 298 L250 296 C222 292 190 284 172 274 C164 268 162 258 168 252 Z"/>
+  <path fill="#fff" opacity="0.9" d="M186 252 C210 248 236 254 258 264 L222 268 C206 266 192 262 186 252 Z"/>
+  <circle cx="150" cy="174" r="7" fill="#fff"/>
+</g>
+  
+    <radialGradient id="coin" cx="0.38" cy="0.32" r="0.75">
+      <stop offset="0" stop-color="#fff3b0"/>
+      <stop offset="0.45" stop-color="#f6c443"/>
+      <stop offset="1" stop-color="#c98510"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffe58a"/>
+      <stop offset="1" stop-color="#a86a06"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)" filter="url(#drop)"/>
+  <g clip-path="url(#plate)"><circle cx="512" cy="512" r="205" fill="none" stroke="#3a2c24" stroke-width="15"/><use href="#magpie" transform="translate(512.0 303.0) rotate(0.00) scale(0.36)"/><use href="#magpie" transform="translate(675.4 381.7) rotate(51.43) scale(0.36)"/><use href="#magpie" transform="translate(715.8 558.5) rotate(102.86) scale(0.36)"/><use href="#magpie" transform="translate(602.7 700.3) rotate(154.29) scale(0.36)"/><use href="#magpie" transform="translate(421.3 700.3) rotate(205.71) scale(0.36)"/><use href="#magpie" transform="translate(308.2 558.5) rotate(257.14) scale(0.36)"/><use href="#magpie" transform="translate(348.6 381.7) rotate(308.57) scale(0.36)"/><g>
+  <circle cx="512" cy="512" r="104" fill="url(#rim)"/>
+  <circle cx="512" cy="512" r="88" fill="url(#coin)"/>
+  <circle cx="512" cy="512" r="70" fill="none" stroke="#b97a0c" stroke-opacity="0.35" stroke-width="5"/>
+  <path fill="#fffdf2" d="M468 416 Q475 455 514 462 Q475 469 468 508 Q461 469 422 462 Q461 455 468 416 Z"/>
+  <path fill="#fffdf2" d="M560 550 Q563 563 576 566 Q563 569 560 582 Q557 569 544 566 Q557 563 560 550 Z"/>
+</g></g>
+</svg>
