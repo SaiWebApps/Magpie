@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """iBroadcast backup for Magpie.
 
-Pushes a finished stash into the user's iBroadcast library. Upload only — this
-module never deletes or renames anything, locally or remotely.
+Pushes a finished stash into the user's iBroadcast library.
 
 Auth is OAuth 2.0 device code: run `make ibroadcast-login` once, approve in a
 browser, and the refresh token keeps the server authorized from then on.
@@ -10,7 +9,7 @@ browser, and the refresh token keeps the server authorized from then on.
 The API shape here follows iBroadcast's official Python uploader:
 https://github.com/iBroadcastMediaServices/ibroadcast-uploaders
 
-Standard library only, deliberately — `make install` should not require pip.
+Standard library only.
 """
 
 import base64
@@ -44,7 +43,6 @@ SCOPES = "user.account:read user.upload user.library:read user.library:write"
 USER_AGENT = "Magpie stash uploader"
 UPLOAD_METHOD = "magpie"
 
-HOME = Path.home()
 TOKEN_PATH = magpie_paths.DIRS.ibroadcast_token
 
 # Checksums this machine has uploaded. Needed because iBroadcast's own index
@@ -75,8 +73,7 @@ class IBroadcastError(Exception):
     """Any failure talking to iBroadcast. Never fatal to a stash.
 
     The message is written for the person using Magpie; action says which
-    button fixes it: "connect_ibroadcast" (connect or reconnect) or "retry".
-    Technical detail goes to the log, never into the message."""
+    button fixes it. Technical detail goes to the log, never into the message."""
 
     def __init__(self, message, action="retry", detail=""):
         super().__init__(message)
@@ -103,7 +100,7 @@ def not_connected():
 # ---------------------------------------------------------------------------
 
 def _request(url, data=None, headers=None, method=None, timeout=NETWORK_TIMEOUT):
-    """Perform one HTTP request. Returns (status_code, body_bytes).
+    """Returns (status_code, body_bytes).
 
     An HTTP error status is returned rather than raised, because iBroadcast
     puts the useful error text in the body of a 4xx. No connection at all
@@ -119,9 +116,7 @@ def _request(url, data=None, headers=None, method=None, timeout=NETWORK_TIMEOUT)
 
 
 def _plain_text(detail, limit=200):
-    """Reduce a response body to one short line.
-
-    Auth failures come back as a full HTML error page; the markup is noise in a
+    """Auth failures come back as a full HTML error page; the markup is noise in a
     tooltip, so tags are dropped and whitespace collapsed."""
     if detail is None:
         return ""
@@ -145,9 +140,6 @@ def _plain_text(detail, limit=200):
 
 
 def _describe_failure(url, status, detail=None):
-    """Turn an HTTP failure into an IBroadcastError a person can act on.
-
-    The status code and iBroadcast's reply go into .detail for the log."""
     logged = f"HTTP {status} from {url}: {_plain_text(detail)}"
     if status == 401:
         return IBroadcastError(EXPIRED, "connect_ibroadcast", logged)
@@ -161,7 +153,6 @@ def _describe_failure(url, status, detail=None):
 
 
 def _json_request(url, data=None, headers=None, method=None, timeout=NETWORK_TIMEOUT):
-    """As _request, but decodes the body as JSON. Returns (status, obj)."""
     status, body = _request(url, data=data, headers=headers, method=method, timeout=timeout)
     try:
         return status, json.loads(body.decode("utf-8"))
@@ -174,12 +165,10 @@ def _form(fields):
 
 
 def _escape_quotes(value):
-    """Escape a value for a multipart Content-Disposition header."""
     return str(value).replace("\\", "\\\\").replace('"', '\\"')
 
 
 def _multipart(fields, file_field, filename, payload):
-    """Build a multipart/form-data body. Returns (body_bytes, content_type)."""
     boundary = "----magpie" + secrets.token_hex(16)
     chunks = []
     for key, value in fields.items():
@@ -249,8 +238,6 @@ def load_token():
 
 
 def save_token(token):
-    """Persist the token dict: owner-only permissions on macOS and Linux,
-    DPAPI-encrypted on Windows."""
     TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(token, indent=2)
     if sys.platform == "win32":
@@ -264,7 +251,6 @@ def save_token(token):
 
 
 def forget_token():
-    """Disconnect: delete the stored sign-in. Nothing in iBroadcast changes."""
     try:
         TOKEN_PATH.unlink()
     except FileNotFoundError:
@@ -285,7 +271,6 @@ def _auth_header(token):
 # ---------------------------------------------------------------------------
 
 def request_device_code():
-    """Start the device flow. Returns the device-code dict."""
     url = OAUTH_DEVICE_URL + "?" + urllib.parse.urlencode({
         "client_id": CLIENT_ID,
         "scope": SCOPES,
@@ -298,9 +283,7 @@ def request_device_code():
 
 
 def exchange_device_code(device_code):
-    """Exchange a device code for a token.
-
-    Returns the token dict, the string 'pending' while the user has not yet
+    """Returns the token dict, the string 'pending' while the user has not yet
     approved in their browser, or 'expired' once the code can no longer be
     used and a fresh one is needed."""
     body = _form({
@@ -325,7 +308,6 @@ def exchange_device_code(device_code):
 
 
 def refresh_token(token):
-    """Trade a refresh token for a fresh access token."""
     if not token.get("refresh_token"):
         raise IBroadcastError(EXPIRED, "connect_ibroadcast", "stored token has no refresh_token")
     body = _form({
@@ -365,7 +347,6 @@ def usable_token(log=lambda m: None):
 # ---------------------------------------------------------------------------
 
 def library_md5s(token):
-    """Return the set of MD5s already in the library, for duplicate skipping."""
     status, obj = _json_request(
         UPLOAD_URL, data=b"", headers={"Authorization": _auth_header(token),
                                        "User-Agent": USER_AGENT})
@@ -411,9 +392,7 @@ def fetch_library(token):
 # from a fresh library download rather than from the reply alone.
 
 def api(mode, token, **fields):
-    """One request to the JSON API at api.ibroadcast.com/<mode>.
-
-    Returns the reply. Raises IBroadcastError when the request fails, the
+    """Raises IBroadcastError when the request fails, the
     session is refused, or iBroadcast answers result: false."""
     body = json.dumps({
         "client": UPLOAD_METHOD,
@@ -439,10 +418,27 @@ def api(mode, token, **fields):
 
 def update_tracks(rows, token):
     """Change tracks in place. Each row is {"file_id": track id, ...fields}:
-    title, track_no, year (a string), genre, and album_id with album to move
-    the track into an existing album. Plays, ratings and playlists stay."""
+    title, track_no, year (a string), genre, album_id with album, and
+    artist_id with artist. A track only moves to an album or artist that
+    exists, so create_album and create_artist come first for a new one.
+    Plays, ratings and playlists stay."""
     for start in range(0, len(rows), 500):   # the web editor's batch size
         api("update_track", token, tracks=rows[start:start + 500])
+
+
+def create_artist(name, token):
+    reply = api("create_artist", token, name=name)
+    if not reply.get("artist_id"):
+        raise IBroadcastError(REFUSED, "retry", f"create_artist: {_plain_text(reply)}")
+    return int(reply["artist_id"])
+
+
+def create_album(name, artist_id, token):
+    """An album left with no tracks disappears on its own."""
+    reply = api("create_album", token, name=name, artist_id=int(artist_id or 0))
+    if not reply.get("album_id"):
+        raise IBroadcastError(REFUSED, "retry", f"create_album: {_plain_text(reply)}")
+    return int(reply["album_id"])
 
 
 def delete_tracks(track_ids, token):
@@ -463,6 +459,36 @@ def library_lastmodified(token):
     return str(status.get("lastmodified") or "")
 
 
+STREAMING_URL = "https://streaming.ibroadcast.com"
+
+
+def download_track(track_id, file_path, dest, token):
+    """Save one track to dest through iBroadcast's streaming server, which
+    signs a request with the access token and the account's user id. The
+    stream is at the account's bitrate (128 kbps without Premium), not the
+    file as uploaded. Written beside dest first, so dest is never partial."""
+    if not file_path:
+        raise IBroadcastError("iBroadcast has no file for this song.", "none", f"track {track_id}: empty file field")
+    user = api("status", token).get("user") or {}
+    query = urllib.parse.urlencode({
+        "Expires": int(time.time()), "Signature": token["access_token"], "file_id": int(track_id),
+        "user_id": user.get("id") or "", "platform": UPLOAD_METHOD, "version": "1"})
+    url = f"{STREAMING_URL}{file_path}?{query}"
+    try:
+        status, body = _request(url, headers={"User-Agent": USER_AGENT}, timeout=UPLOAD_TIMEOUT)
+    except IBroadcastError as exc:   # its detail holds the signed URL; keep the token out of the log
+        raise IBroadcastError(str(exc), exc.action, f"{STREAMING_URL} track {track_id}: no connection") from None
+    if status >= 400:
+        raise _describe_failure(STREAMING_URL, status, body)
+    if not body:
+        raise IBroadcastError("iBroadcast sent an empty file. Try again in a minute.", "retry", f"track {track_id}: 0 bytes")
+    dest = Path(dest)
+    tmp = dest.with_name(dest.name + ".downloading")
+    tmp.write_bytes(body)
+    os.replace(tmp, dest)
+    return dest
+
+
 def decode_table(table):
     """{id: {field: value}} for one library table ({"map": {...}, id: [...]})."""
     table = table if isinstance(table, dict) else {}
@@ -481,8 +507,7 @@ def load_sent():
 
     iBroadcast accepts an upload before it finishes processing it, so a file
     sent a minute ago can still be absent from the library. Such a file must
-    be waited for, not sent again; the time says whether it is that recent.
-    A plain list of MD5s without times also loads, each with time 0."""
+    be waited for, not sent again; the time says whether it is that recent."""
     try:
         with open(SENT_PATH) as f:
             data = json.load(f)
@@ -496,7 +521,6 @@ def load_sent():
 
 
 def record_sent(digests):
-    """Record digests as uploaded now."""
     if not digests:
         return
     merged = load_sent()
@@ -521,7 +545,6 @@ def load_uploaded_names():
 
 
 def record_uploaded_names(names):
-    """Add basenames to the local record of what has been uploaded."""
     if not names:
         return
     merged = load_uploaded_names() | set(names)
@@ -589,8 +612,7 @@ def listed_track_ids(paths, token):
 
 
 def _fill_track_ids(paths, token, track_ids, log):
-    """Record listed track ids in track_ids, if the caller asked for them.
-    A failure here only costs the pairing, never the backup's result."""
+    """A failure here only costs the pairing, never the backup's result."""
     if track_ids is None or not paths:
         return
     try:
@@ -608,7 +630,6 @@ def file_md5(path):
 
 
 def upload_file(path, token):
-    """Upload one file. Raises IBroadcastError on failure."""
     path = Path(path)
     payload = path.read_bytes()
     body, content_type = _multipart(
@@ -653,16 +674,14 @@ def wait_until_listed(files, token, log=lambda m: None,
 
 
 # ---------------------------------------------------------------------------
-# The entry point the server calls
+# Backup
 # ---------------------------------------------------------------------------
 
 def backup(paths, log=lambda m: None, progress=lambda phase, done, total: None, track_ids=None):
-    """Back up finished audio files to iBroadcast and confirm they arrived.
-
-    progress(phase, done, total) reports "backing_up" before each upload and
+    """progress(phase, done, total) reports "backing_up" before each upload and
     "confirming" while waiting for the library to list them. When track_ids
     is a dict, it receives {path: track id} for every file the library lists
-    by title and size, so the caller can pair each file with its track.
+    by title and size.
 
     Returns (status, detail, action). detail is written for the person
     using Magpie; action names the button that helps ("connect_ibroadcast",
@@ -723,7 +742,7 @@ def backup(paths, log=lambda m: None, progress=lambda phase, done, total: None, 
     except IBroadcastError as exc:
         log(f"ibroadcast: {exc} ({exc.detail})")
         return "failed", f"Not backed up: {exc}", exc.action
-    except Exception as exc:  # network stack, disk, anything
+    except Exception as exc:
         log(f"ibroadcast: unexpected failure: {exc}")
         return "failed", "Not backed up: something went wrong while uploading to iBroadcast.", "retry"
 
@@ -741,9 +760,7 @@ def _with_scheme(url):
 
 
 class Connection:
-    """Connecting Magpie to iBroadcast from the app or the Stash button.
-
-    start() opens iBroadcast's approval page flow in the background: it gets a
+    """start() opens iBroadcast's approval page flow in the background: it gets a
     code, waits for the user to approve it in the browser, and gets a fresh
     code whenever one expires, for up to total_seconds. view() says where it
     stands, in words a person can act on."""
@@ -761,7 +778,6 @@ class Connection:
         self.on_connected = lambda: None
 
     def reset(self):
-        """Forget the last attempt's message, e.g. after disconnecting."""
         with self.lock:
             if self.state != "waiting":
                 self.state, self.message, self.url, self.code = "idle", "", "", ""
@@ -847,9 +863,7 @@ class Connection:
 
 
 def login_cli(total_seconds=900):
-    """Run the device-code flow interactively and store the token.
-
-    iBroadcast device codes expire in about three minutes, which is not long
+    """iBroadcast device codes expire in about three minutes, which is not long
     enough to find the page and sign in. Rather than failing, this requests a
     fresh code and reprints it, so the window that matters is total_seconds."""
     if load_token():
@@ -892,7 +906,6 @@ def login_cli(total_seconds=900):
 
 
 def status_cli():
-    """Report whether backup is configured and the token still works."""
     token = load_token()
     if token is None:
         print(f"Not set up. No token at {TOKEN_PATH}.")
