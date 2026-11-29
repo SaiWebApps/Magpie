@@ -34,7 +34,7 @@ app: deps ## Build Magpie.app with the server bundled inside it
 	@"$(VENV_PY)" -m pip install --quiet --disable-pip-version-check pyinstaller
 	@cd "$(CURDIR)" && "$(VENV)/bin/pyinstaller" --noconfirm --log-level WARN --onedir --name magpie-server \
 		--distpath build/server --workpath build/pyinstaller --specpath build \
-		--add-data "$(CURDIR)/magpie.user.js:." --collect-all beets --collect-all mediafile --collect-all confuse \
+		--add-data "$(CURDIR)/magpie.user.js:." --add-data "$(CURDIR)/stash_form.js:." --collect-all beets --collect-all mediafile --collect-all confuse \
 		--hidden-import watchdog.observers.fsevents --hidden-import send2trash.mac magpie_server.py
 	@cd "$(CURDIR)/desktop" && npm install --no-audit --no-fund --silent && npx tauri build --bundles app
 	@echo "Built: $(APP_BUILT)"
