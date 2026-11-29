@@ -3,23 +3,25 @@
 ## Project
 YouTube audio/video stash tool. Components:
 - `magpie.user.js` — Tampermonkey userscript (injects download buttons on YouTube)
+- `stash_form.js` — The Stash form, shared by the YouTube buttons and the app's "+"
 - `magpie_server.py` — Local HTTP server (runs yt-dlp downloads, streams NDJSON progress)
 - `magpie_jobs.py` — Download queue: every stash is a job saved to SQLite
 - `magpie_tools.py` — The bundled, pinned yt-dlp, ffmpeg, ffprobe and deno
 - `magpie_paths.py` — Where Magpie keeps its files on each OS
 - `magpie_ibroadcast.py` — iBroadcast backup module
-- `magpie_tags.py` — Audio tagging from filenames
+- `magpie_tags.py` — Writing audio tags, and the {Album}_{Track} names the library compares against
 - `magpie_library.py` — Song index (beets) of the library folders, paired with iBroadcast tracks; rename, delete, Sync view
 - `desktop/` — Magpie.app (Tauri): the library window and menu bar icon; keeps the server running on 127.0.0.1:7865
 
 ## STOP — DEPLOY CHANGES YOURSELF
 After editing ANY file in this project, deploy the change. Never ask the user to do it.
 
-- **JS changes (`magpie.user.js`):** In Brave, Tampermonkey runs `magpie-disk.user.js`,
-  a stub whose `@require file:///Applications/Magpie/magpie.user.js` loads the script
-  from disk, so edits are live after a YouTube page reload. Bump `@version` in the
-  header on every change anyway: URL installs (`http://127.0.0.1:7865/magpie.user.js`)
-  only update when it increases.
+- **JS changes (`magpie.user.js`, `stash_form.js`):** In Brave, Tampermonkey runs `magpie-disk.user.js`,
+  a stub whose `@require file:///Applications/Magpie/…` lines load both scripts
+  from disk, so edits are live after a YouTube page reload. Bump `@version` in
+  `magpie.user.js` on every change anyway: URL installs (`http://127.0.0.1:7865/magpie.user.js`)
+  only update when it increases. `stash_form.js` is also part of the app, so a change
+  to it needs `make install` too.
   - The stub's header must match `magpie.user.js`'s `@match`/`@grant`/`@connect`/`@run-at`:
     Tampermonkey ignores the header of a `@require`d file. Change one, change both.
   - Never claim the browser runs new code without evidence. After the user reloads,

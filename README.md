@@ -1,8 +1,14 @@
 # Magpie
 
-One-click YouTube audio stash. Adds a **Stash** button to YouTube's action bar (next to Share/Save) that downloads the audio as MP3 to your Mac.
+YouTube audio and video stash. Adds **Stash** and **Stash Playlist** buttons to
+YouTube that open the Stash form: the song's title, artist, album and track
+number, where it's saved, and the rule that names the file. Magpie downloads
+it, writes those details into the file, and backs songs up to iBroadcast.
 
-Two parts: a Tampermonkey userscript (the button) and a local Python server (calls yt-dlp). No browser extension, no extension store, no permissions nightmare.
+Three parts: a Tampermonkey userscript (the buttons), a local Python server
+(calls yt-dlp), and Magpie.app (the library window and menu bar icon). The
+Stash form is one file, `stash_form.js`, shared by the YouTube buttons and the
+app's **+** button.
 
 ## Requirements
 
@@ -30,10 +36,13 @@ make status
 ```
 
 `make install` installs `/Applications/Magpie.app`. The app keeps the Magpie
-server running on `127.0.0.1:7865`, starts at login, and lives in the menu bar;
-closing its window hides it. Its window lists every song in your library
-folders, renames and deletes songs here and in iBroadcast together, and shows
-anything that differs between the two in its Sync view.
+server running on `127.0.0.1:7865` and lives in the menu bar. With "Open at
+login" on in Settings, it starts at login with no window or Dock icon. Closing
+its window (⌘Q, ⌘W or the red button) leaves it in the menu bar; it has a Dock
+icon only while the window is open, and quits from the menu bar icon's menu.
+Its window lists every song in your library folders, renames and deletes songs
+here and in iBroadcast together, and shows anything that differs between the
+two in its Sync view.
 
 Then install the userscript by opening this URL with Tampermonkey enabled:
 
@@ -48,9 +57,16 @@ edit `magpie.user.js` afterwards and the browser keeps running the old text with
 no sign anything is stale. Installed from the URL, Tampermonkey re-reads the
 file from the Magpie server, so changes actually reach the browser.
 
-After editing `magpie.user.js`, bump `@version` at the top — Tampermonkey only
-applies an update when the version increases — then either wait for its update
-check or force one from the Tampermonkey dashboard.
+After editing `magpie.user.js` or `stash_form.js`, bump `@version` at the top
+of `magpie.user.js` — Tampermonkey only applies an update when the version
+increases — then either wait for its update check or force one from the
+Tampermonkey dashboard.
+
+For development, `magpie-disk.user.js` loads both files straight from
+`/Applications/Magpie`, so an edit is live after a page reload. It needs
+"Allow access to file URLs" on for Tampermonkey; install it from
+`http://127.0.0.1:7865/magpie-disk.user.js` and turn the URL-installed script
+off.
 
 Reload any YouTube video — the **Stash** button appears in the action bar.
 
@@ -91,7 +107,8 @@ Rules:
 - The folder is created if it doesn't exist.
 - A missing or malformed config falls back to the defaults rather than failing
   the download. Check `make logs` if a path seems to be ignored.
-- Playlists get a subfolder named after the playlist, inside the folder above.
+- The Stash form's **Save to** picks another library folder, or any folder
+  (which then joins the library folders), for one stash.
 
 To point somewhere else entirely:
 
@@ -157,50 +174,59 @@ What it does and doesn't do:
   Magpie waits until your library shows it, checking every 2 seconds,
   and gives up after 15 minutes with a warning instead of a ✅.
 
-The Stash button shows `Backing up…` during the upload and `Waiting for
-iBroadcast…` until the library lists it, then one of:
+The Stash button shows `⌛ Backing up…` during the upload and `⌛ Waiting for
+iBroadcast…` until the library lists it, then one of these, with the message
+on the line below the video:
 
 | Button | Message | Meaning |
 |---|---|---|
-| ✅ Stashed | `Saved to ~/Music · in iBroadcast` | uploaded, and your library lists it |
-| ✅ Stashed | `Saved to ~/Music · already in iBroadcast` | you already had it |
-| ✅ Stashed | `Saved to ~/Music · iBroadcast backup is off` | you turned backup off |
-| ⚠️ Not in iBroadcast | `Saved to ~/Music · not in iBroadcast yet` | accepted, but not listed after 15 minutes |
-| ⚠️ Backup failed | `Saved to ~/Music · iBroadcast backup failed` | local file is fine, upload isn't |
-| ⚠️ Not backed up | `Saved to ~/Music · not backed up (no iBroadcast login)` | run `make ibroadcast-login` |
+| ✅ Saved | `Saved to Music · backed up to iBroadcast` | uploaded, and your library lists it |
+| ✅ Saved | `Saved to Music · already in iBroadcast` | you already had it |
+| ✅ Saved | `Saved to Music` | backup is off |
+| ✅ Saved | `Saved to Music · waiting for iBroadcast to show it` | accepted, but not listed after 15 minutes |
+| ✅ Saved (not backed up) | `Saved to Music · not backed up yet` | the local file is fine, the upload isn't |
+| ✅ Saved (not backed up) | `Saved to Music · not backed up` | Magpie isn't connected to iBroadcast |
 
-## Track names and tags
+## The Stash form
 
-Name a stash `{Album}_{Track}` and Magpie writes real tags into the file before
-it uploads:
+The YouTube buttons and the app's **+** open the same form:
 
-```
-AC3_AgainstAllOdds.mp3      album = AC        title = AC3_AgainstAllOdds
-AC_Mirage_Escape.mp3        album = AC        title = AC_Mirage_Escape
-WetLeg_NotFun.mp3           album = WetLeg    title = WetLeg_NotFun
-Espresso.mp3                (no album)        title = Espresso
-```
+- **Audio / Video**, remembered for the next stash.
+- **Title, Artist, Album, Track** — the record. They start from what YouTube
+  reports (YouTube Music songs carry artist, album and track number; other
+  videos only a title), and Artist and Album suggest what's already in your
+  library. A video has a Title only.
+- **Save to** — your library folders, **Choose Folder…**, and **A folder for
+  each Album**, which saves a song into a folder named after its album.
+- **Name** — the rule that names the file, built from fields and the text
+  between them with **＋**. The line under it is exactly where the file will
+  land. Text between two fields appears only when both have a value, so an
+  empty album leaves no stray separator.
 
-The leading token up to the **first** underscore becomes the album. The title
-is the **whole filename** — the album is a grouping key, not something to strip
-out. Removing it would turn `AC2_FlightOverVenice`, `AC3_ManInWolfHood` and
-`AC4_Pirates` into titles that no longer say which game they came from, and
-since all three share the album `AC`, that information would be gone for good.
+A playlist lists each video with its title and file name; Album starts as the
+playlist's name and each song's track number is its place in the playlist.
+Stashing a song that's already saved, or already in iBroadcast, asks before
+replacing or uploading a second copy.
 
-A name with no underscore gets a title only — inventing an album from a single
-word is worse than leaving it unset.
+The format, the name rule and **A folder for each Album** are kept in
+`config.json` (`stash_format`, `name_rule`, `album_folders`), so the app and
+the YouTube buttons always show the same ones.
 
-**Track numbers** are left alone. A stash carries no track number, and Magpie
-never rewrites other files to make room for a new one. Sort by title to see an
-album in filename order; an album view that orders by track number lists new
-songs outside that order.
+The record is written into the file's details before it uploads, so
+iBroadcast and the Music app file it under the right title, artist and album.
+Tagging is a stream copy: the audio is never re-encoded, and embedded cover
+art is kept where the container allows it. A tagging failure never fails a
+stash.
 
-This matters because yt-dlp leaves downloads with no tags at all. Untagged
-files show up in iBroadcast as "Unknown Album" with the filename as the title,
-so a stash saved as `Foo.mp3.m4a` would appear as `Music/Foo.mp3`.
+A link dropped on the app's window stashes at once, with its record from what
+YouTube reports and the file named by the rule.
 
-**Album aliases** fold related prefixes into one album. Every Assassin's Creed
-numbering lands under `AC`:
+### Album shortcuts
+
+The library's Sync view compares each file's name with its details under the
+`{Album}_{Track}` convention: the part before the first underscore is the
+album, the whole name is the title. **Album shortcuts** (Settings, or
+`album_aliases` in `config.json`) fold related prefixes into one album:
 
 ```json
 {
@@ -210,39 +236,16 @@ numbering lands under `AC`:
 }
 ```
 
-Add your own — `"Bond2": "Bond"` and so on. Set `"tag_from_filename": false` to
-turn tagging off entirely.
-
-Tagging is a stream copy, so the audio is never re-encoded. Embedded cover art
-is preserved where the container allows it. A tagging failure never fails a
-stash: an untagged file is still a good file.
-
 ## When something fails
 
-Failures stay on screen. The button holds its failed state — `⚠️ Failed`,
-`⚠️ Backup failed`, `⚠️ Not in iBroadcast`, `⚠️ Not backed up`, `⚠️ Timeout` —
-until you start another stash, rather than
-resetting itself after a few seconds and taking the reason with it.
+Failures stay on screen: the button holds `⚠️ Not saved` (or `⚠️ Partly
+saved` for a playlist) until you start another stash, and the line below the
+video says what happened and offers the button that helps — **Try Again**,
+**Connect iBroadcast…**, **Choose a Folder**. A failed backup never means a
+failed stash: if the message starts with `Saved to`, your local file is
+already on disk.
 
-**Hover the message to read the error.** Both the button and the line below the
-video carry the full text as a tooltip; the line below is marked with a dotted
-underline and `hover for details` when there's something to read. The same text
-also goes to the browser console.
-
-Errors say what to do next rather than echoing a server error page. A rejected
-token reads:
-
-```
-iBroadcast rejected the credentials (HTTP 403). Re-authorize with:  make ibroadcast-login
-```
-
-The format dropdown stays usable while a failure is showing, so you can switch
-between MP3 and MP4 before retrying.
-
-A failed backup never means a failed stash — if the message starts with
-`Saved to`, your local file is already on disk.
-
-To turn it off, set this in `config.json`:
+To turn backup off, set this in `config.json`:
 
 ```json
 {
@@ -250,16 +253,16 @@ To turn it off, set this in `config.json`:
 }
 ```
 
-It's on by default. Until you've run `make ibroadcast-login`, each stash says
-`⚠️ Not backed up` so a missing backup never passes for a finished one.
+It's on by default. Until iBroadcast is connected, each stash says
+`not backed up`, so a missing backup never passes for a finished one.
 
 ## Usage
 
 1. Go to any YouTube video
-2. Click **Stash** in the action bar
-3. Edit the filename if you want, hit OK
-4. Progress shows on the button (Queued, Converting, Backing up, Waiting for iBroadcast)
-5. Path appears below the video when done — click to copy
+2. Click **Stash** in the action bar, or **Stash Playlist** next to a playlist
+3. Check the record and where it will land, then click **Stash**
+4. Progress shows on the button (Waiting its turn, Downloading, Converting, Backing up, Waiting for iBroadcast)
+5. The result appears below the video when done
 
 ### Leaving the page
 
@@ -269,9 +272,9 @@ to another video or even restarting the server doesn't stop it. Jobs left
 unfinished when the server stops pick up again when it starts.
 
 Come back to the video and the button shows where the job is — `⌛ Converting…`,
-`✅ Stashed` with the saved path, or the failure with its reason on hover.
+`✅ Saved` with where it went, or the failure and what to do about it.
 Finished jobs are shown this way for 24 hours. The server runs up to three
-jobs at once; any more wait their turn as `⌛ Queued…`.
+jobs at once; any more wait their turn as `⌛ Waiting its turn…`.
 
 ## Makefile targets
 
