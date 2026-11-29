@@ -14,6 +14,7 @@
       {
         "label": "main",
         "title": "Magpie",
+        "visible": false,
         "width": 1100,
         "height": 680,
         "minWidth": 760,
@@ -46,6 +47,9 @@
       "icons/icon.ico"
     ],
     "category": "Music",
+    "macOS": {
+      "signingIdentity": "Apple Development: Sairam Krishnan (35DKB6MH85)"
+    },
     "resources": {
       "../../build/server/magpie-server/": "server/magpie-server/"
     }
