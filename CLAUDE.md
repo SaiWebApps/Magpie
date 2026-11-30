@@ -9,8 +9,8 @@ YouTube audio/video stash tool. Components:
 - `magpie_tools.py` — The bundled, pinned yt-dlp, ffmpeg, ffprobe and deno
 - `magpie_paths.py` — Where Magpie keeps its files on each OS
 - `magpie_ibroadcast.py` — iBroadcast backup module
-- `magpie_tags.py` — Writing audio tags, and the {Album}_{Track} names the library compares against
-- `magpie_library.py` — Song index (beets) of the library folders, paired with iBroadcast tracks; rename, delete, Sync view
+- `magpie_tags.py` — Writing audio tags into a file
+- `magpie_library.py` — Song index (beets) of the library folders, paired with iBroadcast tracks; edit (tags + rename by the name rule), delete, Sync view
 - `desktop/` — Magpie.app (Tauri): the library window and menu bar icon; keeps the server running on 127.0.0.1:7865
 
 ## STOP — DEPLOY CHANGES YOURSELF

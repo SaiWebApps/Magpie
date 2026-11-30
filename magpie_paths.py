@@ -137,6 +137,11 @@ class Dirs:
     def server_token(self):
         return self.state / "server-token"
 
+    @property
+    def stash_buttons_seen(self):
+        """Present once a YouTube page's Stash button has asked Magpie about its video."""
+        return self.state / "stash-buttons-seen"
+
     # ---- where downloads go by default ----
 
     def music(self):

@@ -1,4 +1,4 @@
-- [Shell proxy vs localhost](reference_shell-proxy-localhost.md) — can't trust shell-curl streaming tests against 127.0.0.1; verify in browser
+- [Shell proxy vs localhost](reference_shell-proxy-localhost.md) — can't trust shell-curl streaming tests against 127.0.0.1; verify in browser; relaunch the app without proxy vars after `make install`
 - [No handoffs](feedback_no-handoffs.md) — Deploy changes yourself: bump @version, restart server, verify health. Never ask user.
 - [iBroadcast library API facts](reference_ibroadcast-library-api.md) — library mode works with the upload token; size = exact upload bytes; edits keep MD5; update_track edits in place; new albums need create_album
 - [Magpie skill location](project_skill-location.md) — Magpie skills live in /Applications/Magpie/.claude/skills, not ~/.claude-work/skills

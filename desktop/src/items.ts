@@ -3,7 +3,6 @@ import type { Account, Folder, GroupKey, Job, RemoteOnly, Song, SyncEntry, SyncV
 export type MacCell =
   | { k: "folder"; folder?: Folder; color: number }
   | { k: "missing"; folderGone: boolean }
-  | { k: "mismatch"; entry: SyncEntry }          // the file's stored details are older than its name
   | { k: "download" }                            // only in iBroadcast
   | { k: "failed"; error: string; job: Job }     // a stash that didn't download
   | { k: "busy" }
@@ -22,12 +21,9 @@ export type Item = {
   key: string;
   kind: "audio" | "video";
   name: string;        // the file name exactly as on disk
-  album: string;
+  album: string;       // the album stored in the file
   artist: string;
   length: number;      // seconds; 0 when unknown
-  stem: string;        // the whole file name, without its extension
-  prefix: string;      // the part before the first "_", "" if none
-  base: string;        // the file name without the prefix
   dir: string;         // the folder the file is in, "" when it isn't on this Mac
   libraryFolder: string; // the library folder holding it, "" when none
   color: string;       // its album's color, "" when it has no album
@@ -40,22 +36,6 @@ export type Item = {
   ib: IbCell;
 };
 
-/** A file name's parts: the album is the part before the first "_" (through
- * the album shortcuts). The name is the whole file name, unchanged. */
-export function nameParts(stem: string, aliases: Record<string, string>, tagAlbum = "") {
-  const cut = stem.indexOf("_");
-  if (cut <= 0 || cut === stem.length - 1) return { name: stem, album: tagAlbum, prefix: "", base: stem };
-  const prefix = stem.slice(0, cut).trim();
-  const base = stem.slice(cut + 1).trim();
-  return { name: stem, album: aliases[prefix] ?? prefix, prefix, base };
-}
-
-export function withAlbum(stem: string, album: string, aliases: Record<string, string>): string {
-  const base = nameParts(stem, aliases).base;
-  const clean = album.trim();
-  return clean ? `${clean}_${base}` : base;
-}
-
 export function dirOf(path: string): string {
   const cut = path.lastIndexOf("/");
   return cut > 0 ? path.slice(0, cut) : path;
@@ -63,7 +43,7 @@ export function dirOf(path: string): string {
 
 const byText = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: "base", numeric: true });
 
-const MISMATCH_GROUPS: GroupKey[] = ["renamed_in_ibroadcast", "changed_on_mac", "track_numbers"];
+const MISMATCH_GROUPS: GroupKey[] = ["renamed_in_ibroadcast", "changed_on_mac"];
 
 function jobProgress(job: Job): { progress: number; text: string; saving: boolean } {
   const m = job.message;
@@ -80,10 +60,10 @@ function jobProgress(job: Job): { progress: number; text: string; saving: boolea
 }
 
 export function buildItems(songs: Song[], sync: SyncView | null, jobs: Job[], folders: Folder[],
-  account: Account, aliases: Record<string, string>, pending: Map<string, string>): Item[] {
+  account: Account, pending: Map<string, string>): Item[] {
   const reviews = new Map<number, { group: GroupKey; entry: SyncEntry }>();
   if (sync) {
-    for (const group of [...MISMATCH_GROUPS, "tags_out_of_date"] as GroupKey[]) {
+    for (const group of MISMATCH_GROUPS) {
       for (const entry of sync.groups[group] as SyncEntry[]) reviews.set(entry.id, { group, entry });
     }
   }
@@ -92,13 +72,11 @@ export function buildItems(songs: Song[], sync: SyncView | null, jobs: Job[], fo
   const items: Item[] = [];
 
   for (const song of songs) {
-    const parts = nameParts(song.name, aliases, song.album);
     const key = `s${song.id}`;
     const review = reviews.get(song.id);
     const index = folderAt(song.folder);
     let mac: MacCell = { k: "folder", folder: folders[index], color: index };
     if (song.missing) mac = { k: "missing", folderGone: !(folders[index]?.exists ?? false) };
-    else if (review?.group === "tags_out_of_date") mac = { k: "mismatch", entry: review.entry };
 
     let ib: IbCell;
     const working = ["uploading", "sending", "deleting"].includes(song.ib_state);
@@ -109,38 +87,35 @@ export function buildItems(songs: Song[], sync: SyncView | null, jobs: Job[], fo
     else if (song.ib_state === "unverified" && song.ib_action === "none") ib = { k: "warn", message: song.ib_message };
     else if (song.ib_state === "unverified") ib = { k: "failed", message: song.ib_message, action: song.ib_action };
     else if (!connected) ib = { k: "none" };
-    else if (review && MISMATCH_GROUPS.includes(review.group)) ib = { k: "mismatch", group: review.group, entry: review.entry };
+    else if (review) ib = { k: "mismatch", group: review.group, entry: review.entry };
     else if (song.pair_state !== "paired") ib = song.missing ? { k: "none" } : { k: "backup" };
     else ib = { k: "ok" };
 
-    if (song.kind === "video") parts.album = "";
-    items.push({ key, kind: song.kind, ...parts, artist: song.artist, length: song.length, stem: song.name,
-      dir: dirOf(song.path), libraryFolder: song.folder, color: "", song, mac, ib });
+    items.push({ key, kind: song.kind, name: song.name, album: song.kind === "video" ? "" : song.album,
+      artist: song.artist, length: song.length, dir: dirOf(song.path), libraryFolder: song.folder, color: "",
+      song, mac, ib });
   }
 
   for (const remote of sync?.groups.only_in_ibroadcast ?? []) {
     const key = `t${remote.ib_track_id}`;
-    const parts = nameParts(remote.remote.title, aliases, remote.remote.album);
     items.push({
-      key, kind: "audio", ...parts, album: remote.remote.album || parts.album, artist: remote.remote.artist,
-      length: remote.remote.length, stem: remote.remote.title, dir: "", libraryFolder: "", color: "", remote,
+      key, kind: "audio", name: remote.remote.title, album: remote.remote.album, artist: remote.remote.artist,
+      length: remote.remote.length, dir: "", libraryFolder: "", color: "", remote,
       mac: pending.has(key) ? { k: "busy" } : { k: "download" }, ib: { k: "ok" },
     });
   }
 
   for (const job of jobs) {
     if (job.state === "done") continue;
-    const stem = job.name || job.url;
-    const parts = nameParts(stem, aliases);
     const key = `j${job.id}`;
     const step = jobProgress(job);
     const fallback = folders.findIndex((f) => (job.format === "mp3" ? f.audio_default : f.video_default));
     const index = job.folder ? folderAt(job.folder) : fallback;
     const failed = job.state === "failed";
-    if (job.format === "mp4") parts.album = "";
     items.push({
-      key, kind: job.format === "mp4" ? "video" : "audio", ...parts, artist: "", length: 0, stem,
-      dir: step.saving ? folders[index]?.path ?? "" : "", libraryFolder: folders[index]?.path ?? "", color: "", job,
+      key, kind: job.format === "mp4" ? "video" : "audio", name: job.name || job.url,
+      album: job.format === "mp4" ? "" : job.record?.fields.album ?? "", artist: "",
+      length: 0, dir: step.saving ? folders[index]?.path ?? "" : "", libraryFolder: folders[index]?.path ?? "", color: "", job,
       progress: failed ? undefined : step.progress, lengthText: failed ? "" : step.text,
       mac: failed ? { k: "failed", error: job.message.error ?? "", job }
         : step.saving ? { k: "folder", folder: folders[index], color: index } : { k: "none" },
@@ -187,7 +162,7 @@ export const ISSUES: { issue: Issue; label: string }[] = [
 
 export function issuesOf(item: Item): Issue[] {
   const out: Issue[] = [];
-  if (item.ib.k === "mismatch" || item.ib.k === "warn" || item.mac.k === "mismatch") out.push("mismatch");
+  if (item.ib.k === "mismatch" || item.ib.k === "warn") out.push("mismatch");
   if (item.ib.k === "failed" || item.mac.k === "failed") out.push("failed");
   if (item.mac.k === "missing") out.push("missing");
   return out;
@@ -218,7 +193,7 @@ export const SORT_KEYS: { key: SortKey; label: string }[] = [
 
 function urgency(item: Item): number {
   if (item.mac.k === "failed" || item.mac.k === "missing" || item.ib.k === "failed") return 0;
-  if (item.mac.k === "mismatch" || item.ib.k === "mismatch" || item.ib.k === "warn") return 1;
+  if (item.ib.k === "mismatch" || item.ib.k === "warn") return 1;
   if (item.mac.k === "busy" || item.ib.k === "busy" || item.progress !== undefined) return 2;
   if (item.mac.k === "download" || item.ib.k === "backup") return 3;
   return 4;

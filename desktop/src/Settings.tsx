@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { Button, Dialog, Heading, Modal, ModalOverlay, Switch } from "react-aria-components";
+import {
+  Button, Dialog, Heading, ListBox, ListBoxItem, Menu, MenuItem, MenuTrigger, Modal, ModalOverlay, Popover, Select,
+  SelectValue, Separator, Switch,
+} from "react-aria-components";
 import {
   api, openInBrowser, pickFolder, reveal, SERVER, setStartAtLogin, startAtLogin,
-  type Account, type Folder, type IBroadcastState, type Settings,
+  type Account, type Folder, type IBroadcastState, type RulePart, type Settings,
 } from "./api";
 
 type Props = {
@@ -14,10 +17,13 @@ type Props = {
   onFolders: (folders: Folder[]) => void;
   onConnect: () => void;
   onDisconnected: (state: IBroadcastState) => void;
-  onSettings: (settings: Settings) => void;
   onFail: (e: unknown) => void;
   onNotice: (text: string) => void;
 };
+
+const VIDEO_HEIGHTS: [number, string][] = [[0, "Best"], [2160, "2160p"], [1440, "1440p"], [1080, "1080p"], [720, "720p"]];
+const FIELD_LABELS = { title: "Title", artist: "Artist", album: "Album" } as const;
+type RuleField = keyof typeof FIELD_LABELS;
 
 export default function SettingsDialog(props: Props) {
   const { open, onClose } = props;
@@ -32,14 +38,13 @@ export default function SettingsDialog(props: Props) {
   );
 }
 
-function SettingsBody({ section, onClose, account, folders, onFolders, onConnect, onDisconnected, onSettings, onFail, onNotice }: Props) {
+function SettingsBody({ section, onClose, account, folders, onFolders, onConnect, onDisconnected, onFail, onNotice }: Props) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [login, setLogin] = useState<boolean | null>(null);
-  const [rows, setRows] = useState<[string, string][]>([]);
   const youtube = useRef<HTMLElement>(null);
 
   useEffect(() => {
-    api.settings().then((s) => { setSettings(s); setRows(Object.entries(s.album_aliases)); }).catch(onFail);
+    api.settings().then(setSettings).catch(onFail);
     startAtLogin().then(setLogin).catch(() => setLogin(null));
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -48,19 +53,16 @@ function SettingsBody({ section, onClose, account, folders, onFolders, onConnect
   }, [settings, section]);
 
   const save = async (changes: Partial<Settings>) => {
-    try {
-      const next = await api.saveSettings(changes);
-      setSettings(next);
-      onSettings(next);
-    } catch (e) { onFail(e); }
-  };
-  const saveRows = (next: [string, string][]) => {
-    setRows(next);
-    save({ album_aliases: Object.fromEntries(next.filter(([k, v]) => k.trim() && v.trim())) });
+    try { setSettings(await api.saveSettings(changes)); } catch (e) { onFail(e); }
   };
 
   const folderCall = async (run: () => Promise<{ folders: Folder[] }>) => {
     try { onFolders((await run()).folders); } catch (e) { onFail(e); }
+  };
+  const change = async (kind: "audio" | "video") => {
+    const path = await pickFolder(kind === "audio" ? "Save songs to" : "Save videos to");
+    if (!path) return;
+    folderCall(async () => { await api.addFolder(path); return api.setDefault(kind, path); });
   };
   const addFolder = async () => {
     const path = await pickFolder("Add a Folder");
@@ -77,6 +79,20 @@ function SettingsBody({ section, onClose, account, folders, onFolders, onConnect
     } catch (e) { onFail(e); }
   };
 
+  const place = (f: Folder) => (
+    <>
+      <span className="dot" style={{ background: placeColor(folders.indexOf(f)) }} />
+      <span className="folder-path">{f.path}</span>
+      {!f.exists && <span className="crit-text">Not found</span>}
+      {f.exists
+        ? <Button className="link" onPress={() => reveal(f.path)}>Show</Button>
+        : <Button className="link" onPress={() => locate(f)}>Locate…</Button>}
+    </>
+  );
+  const songs = folders.find((f) => f.audio_default);
+  const videos = folders.find((f) => f.video_default);
+  const others = folders.filter((f) => !f.audio_default && !f.video_default);
+
   return (
     <>
       <div className="sheet-head">
@@ -85,6 +101,59 @@ function SettingsBody({ section, onClose, account, folders, onFolders, onConnect
       </div>
       {!settings ? <div className="empty"><span className="spin" aria-hidden /></div> : (
         <div className="settings">
+          <section>
+            <h3>Saving</h3>
+            {([["audio", "Songs", songs], ["video", "Videos", videos]] as const).map(([kind, label, f]) => (
+              <div key={kind} className={`folder-row${f && !f.exists ? " gone" : ""}`}>
+                <span className="row-label">{label}</span>
+                {f && place(f)}
+                <Button className="btn" onPress={() => change(kind)}>Change…</Button>
+              </div>
+            ))}
+            <Switch className="switch" isSelected={settings.album_folders} onChange={(on) => save({ album_folders: on })}>
+              <span className="track" />A folder for each Album
+            </Switch>
+            <div className="line">
+              <span className="row-label wide">Largest video size</span>
+              <Select aria-label="Largest video size" selectedKey={String(settings.video_max_height)}
+                onSelectionChange={(key) => key != null && save({ video_max_height: Number(key) })}>
+                <Button className="btn"><SelectValue /><span className="chev" aria-hidden>⌄</span></Button>
+                <Popover className="pop glass menu-pop" placement="bottom start" offset={4}>
+                  <ListBox className="suggest-list">
+                    {VIDEO_HEIGHTS.map(([height, label]) => (
+                      <ListBoxItem key={height} id={String(height)} textValue={label} className="mi">{label}</ListBoxItem>
+                    ))}
+                  </ListBox>
+                </Popover>
+              </Select>
+            </div>
+          </section>
+
+          <section>
+            <h3>Naming</h3>
+            <div className="line">
+              <span className="row-label wide">File name</span>
+              <RuleEditor rule={settings.name_rule} onChange={(name_rule) => save({ name_rule })} />
+            </div>
+          </section>
+
+          <section>
+            <h3>Library</h3>
+            <div className="line">
+              <h4>Other folders</h4>
+              <span className="grow" />
+              <Button className="btn" onPress={addFolder}>Add Folder…</Button>
+            </div>
+            <div className="folders">
+              {others.map((f) => (
+                <div key={f.path} className={`folder-row${f.exists ? "" : " gone"}`}>
+                  {place(f)}
+                  <Button className="link" onPress={() => folderCall(() => api.removeFolder(f.path))}>Remove</Button>
+                </div>
+              ))}
+            </div>
+          </section>
+
           <section>
             <h3>iBroadcast</h3>
             <div className="line">
@@ -100,72 +169,86 @@ function SettingsBody({ section, onClose, account, folders, onFolders, onConnect
               )}
             </div>
             <Switch className="switch" isSelected={settings.ibroadcast_upload} onChange={(on) => save({ ibroadcast_upload: on })}>
-              <span className="track" />Back up new songs
+              <span className="track" />Back up songs automatically
             </Switch>
-            <Switch className="switch" isSelected={settings.show_track_numbers} onChange={(on) => save({ show_track_numbers: on })}>
-              <span className="track" />Show track-number mismatches
+            <Switch className="switch" isSelected={settings.ibroadcast_delete} onChange={(on) => save({ ibroadcast_delete: on })}>
+              <span className="track" />Delete from iBroadcast too
             </Switch>
           </section>
 
-          <section>
-            <h3>Folders</h3>
-            <div className="folders">
-              {folders.map((f, i) => (
-                <div key={f.path} className={`folder-row${f.exists ? "" : " gone"}`}>
-                  <span className="dot" style={{ background: placeColor(i) }} />
-                  <span className="folder-name" title={f.display}>{f.name}</span>
-                  {!f.exists && <span className="crit-text">Not found</span>}
-                  <span className="grow" />
-                  <Button className={`tag${f.audio_default ? " on" : ""}`} isDisabled={!f.exists}
-                    onPress={() => !f.audio_default && folderCall(() => api.setDefault("audio", f.path))}>Audio</Button>
-                  <Button className={`tag${f.video_default ? " on" : ""}`} isDisabled={!f.exists}
-                    onPress={() => !f.video_default && folderCall(() => api.setDefault("video", f.path))}>Video</Button>
-                  {f.exists
-                    ? <Button className="link" onPress={() => reveal(f.path)}>Show</Button>
-                    : <Button className="link" onPress={() => locate(f)}>Locate…</Button>}
-                  <Button className="link" isDisabled={f.audio_default || f.video_default}
-                    onPress={() => folderCall(() => api.removeFolder(f.path))}>Remove</Button>
-                </div>
-              ))}
-            </div>
-            <Button className="btn" onPress={addFolder}>Add Folder…</Button>
-          </section>
-
-          <section>
-            <h3>Names</h3>
-            <h4>Album shortcuts</h4>
-            <div className="aliases">
-              {rows.map(([k, v], i) => (
-                <div key={i} className="alias-row">
-                  <input aria-label="Starts with" value={k} onChange={(e) => { const n = [...rows]; n[i] = [e.currentTarget.value, v]; setRows(n); }} onBlur={() => saveRows(rows)} />
-                  <span className="muted">→</span>
-                  <input aria-label="Album" value={v} onChange={(e) => { const n = [...rows]; n[i] = [k, e.currentTarget.value]; setRows(n); }} onBlur={() => saveRows(rows)} />
-                  <Button className="link" onPress={() => saveRows(rows.filter((_, j) => j !== i))}>Remove</Button>
-                </div>
-              ))}
-              <Button className="btn" onPress={() => setRows([...rows, ["", ""]])}>Add Shortcut</Button>
-            </div>
-          </section>
-
-          {login !== null && (
-            <section>
-              <h3>Magpie</h3>
+          <section ref={youtube}>
+            <h3>Magpie</h3>
+            {login !== null && (
               <Switch className="switch" isSelected={login} onChange={async (on) => { await setStartAtLogin(on); setLogin(on); }}>
                 <span className="track" />Open at login
               </Switch>
-            </section>
-          )}
-
-          <section ref={youtube}>
-            <h3>Stash buttons on YouTube</h3>
+            )}
             <div className="line">
-              <Button className="btn" onPress={() => openInBrowser("https://www.tampermonkey.net/")}>Get Tampermonkey</Button>
-              <Button className="btn primary" onPress={() => openInBrowser(`${SERVER}/magpie.user.js`)}>Add Stash Buttons</Button>
+              <span>Stash buttons on YouTube</span>
+              <span className="grow" />
+              {settings.stash_buttons ? <span className="on-text"><span className="ic good">✓</span>On</span> : <>
+                <Button className="btn" onPress={() => openInBrowser("https://www.tampermonkey.net/")}>Get Tampermonkey</Button>
+                <Button className="btn primary" onPress={() => openInBrowser(`${SERVER}/magpie.user.js`)}>Add Stash Buttons</Button>
+              </>}
             </div>
           </section>
         </div>
       )}
     </>
+  );
+}
+
+/** The name rule, as in the Stash form: fields and the text between them.
+ * The last field can't be removed. */
+function RuleEditor({ rule, onChange }: { rule: RulePart[]; onChange: (rule: RulePart[]) => void }) {
+  const [fresh, setFresh] = useState<number | null>(null);
+  const fields = rule.filter((part) => "field" in part).length;
+  const without = (i: number) => rule.filter((_, j) => j !== i);
+  const add = (key: React.Key) => {
+    if (key === "text") {
+      setFresh(rule.length);
+      onChange([...rule, { text: " - " }]);
+    } else {
+      onChange([...rule, { field: key as RuleField }]);
+    }
+  };
+  return (
+    <div className="chips">
+      {rule.map((part, i) => (
+        <span key={i} className="chip">
+          {"field" in part ? <span>{FIELD_LABELS[part.field]}</span> : (
+            <TextPart value={part.text} focus={fresh === i}
+              onCommit={(text) => { setFresh(null); onChange(text ? rule.map((p, j) => (j === i ? { text } : p)) : without(i)); }} />
+          )}
+          <Button className="chip-x" aria-label="Remove" isDisabled={"field" in part && fields === 1}
+            onPress={() => onChange(without(i))}>✕</Button>
+        </span>
+      ))}
+      <MenuTrigger>
+        <Button className="chip-add" aria-label="Add">＋</Button>
+        <Popover className="pop glass menu-pop" placement="bottom start" offset={4}>
+          <Menu className="where-menu" aria-label="Add" onAction={add}>
+            {(Object.keys(FIELD_LABELS) as RuleField[]).map((field) => (
+              <MenuItem key={field} id={field} className="mi">{FIELD_LABELS[field]}</MenuItem>
+            ))}
+            <Separator className="menu-sep" />
+            <MenuItem id="text" className="mi">Text</MenuItem>
+          </Menu>
+        </Popover>
+      </MenuTrigger>
+    </div>
+  );
+}
+
+function TextPart({ value, focus, onCommit }: { value: string; focus: boolean; onCommit: (text: string) => void }) {
+  const [text, setText] = useState(value);
+  useEffect(() => setText(value), [value]);
+  return (
+    <input aria-label="Text" value={text} spellCheck={false} autoFocus={focus}
+      onFocus={(e) => { if (focus) e.currentTarget.select(); }}
+      onChange={(e) => setText(e.currentTarget.value)}
+      onBlur={() => { if (text !== value || !text) onCommit(text); }}
+      onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); e.currentTarget.blur(); } }} />
   );
 }
 

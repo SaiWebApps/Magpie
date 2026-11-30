@@ -1,9 +1,9 @@
 # Magpie
 
 YouTube audio and video stash. Adds **Stash** and **Stash Playlist** buttons to
-YouTube that open the Stash form: the song's title, artist, album and track
-number, where it's saved, and the rule that names the file. Magpie downloads
-it, writes those details into the file, and backs songs up to iBroadcast.
+YouTube that open the Stash form: the song's title, artist and album, where
+it's saved, and the rule that names the file. Magpie downloads it, writes
+those details into the file, and backs songs up to iBroadcast.
 
 Three parts: a Tampermonkey userscript (the buttons), a local Python server
 (calls yt-dlp), and Magpie.app (the library window and menu bar icon). The
@@ -157,9 +157,10 @@ make ibroadcast-status
 
 What it does and doesn't do:
 
-- **Upload only.** Magpie never deletes or renames anything in your library.
-  If you'd rather have two-way sync, use iBroadcast's own MediaSync app —
-  but be aware that removing a track there can remove it from your disk.
+- **Edits reach iBroadcast.** Changing a song's title, artist or album in
+  Magpie changes its iBroadcast track in place. Deleting a song in Magpie
+  deletes its track too, unless **Delete from iBroadcast too** is off in
+  Settings; then the track stays and shows as only in iBroadcast.
 - **Audio only.** MP4 video stashes are never sent; iBroadcast is a music
   service.
 - **Duplicates are skipped.** A file counts as already there only when your
@@ -192,16 +193,17 @@ on the line below the video:
 The YouTube buttons and the app's **+** open the same form:
 
 - **Audio / Video**, remembered for the next stash.
-- **Title, Artist, Album, Track** — the record. They start from what YouTube
-  reports (YouTube Music songs carry artist, album and track number; other
-  videos only a title), and Artist and Album suggest what's already in your
-  library. A video has a Title only.
-- **Save to** — your library folders, **Choose Folder…**, and **A folder for
+- **Title, Artist, Album**: the record. They start from what YouTube
+  reports (YouTube Music songs carry artist and album; other videos only a
+  title), and Artist and Album suggest what's already in your library. A
+  video has a Title only. A track number YouTube Music reports, or a song's
+  place in a playlist, is written into the file without being shown.
+- **Save to**: your library folders, **Choose Folder…**, and **A folder for
   each Album**, which saves a song into a folder named after its album.
-- **Name** — the rule that names the file, built from fields and the text
-  between them with **＋**. The line under it is exactly where the file will
-  land. Text between two fields appears only when both have a value, so an
-  empty album leaves no stray separator.
+- **Name**: the rule that names the file, built from Title, Artist and Album
+  and the text between them with **＋**. The line under it is exactly where
+  the file will land. Text between two fields appears only when both have a
+  value, so an empty album leaves no stray separator.
 
 A playlist lists each video with its title and file name; Album starts as the
 playlist's name and each song's track number is its place in the playlist.
@@ -210,31 +212,40 @@ replacing or uploading a second copy.
 
 The format, the name rule and **A folder for each Album** are kept in
 `config.json` (`stash_format`, `name_rule`, `album_folders`), so the app and
-the YouTube buttons always show the same ones.
+the YouTube buttons always show the same ones. The name rule and **A folder
+for each Album** are in Settings too.
 
 The record is written into the file's details before it uploads, so
 iBroadcast and the Music app file it under the right title, artist and album.
-Tagging is a stream copy: the audio is never re-encoded, and embedded cover
-art is kept where the container allows it. A tagging failure never fails a
-stash.
+Tagging is a stream copy: the audio is never re-encoded. A tagging failure
+never fails a stash.
 
 A link dropped on the app's window stashes at once, with its record from what
 YouTube reports and the file named by the rule.
 
-### Album shortcuts
+### The library
 
-The library's Sync view compares each file's name with its details under the
-`{Album}_{Track}` convention: the part before the first underscore is the
-album, the whole name is the title. **Album shortcuts** (Settings, or
-`album_aliases` in `config.json`) fold related prefixes into one album:
+The library window and its Sync view take each song's title, artist and
+album from its file, never from its file name. Editing a song changes those
+details in the file, renames the file by the name rule, and sends the change
+to iBroadcast. The Sync view lists every song whose title or album differs
+from its iBroadcast track, with **Use This Mac's** and **Use iBroadcast's**.
 
-```json
-{
-  "album_aliases": {
-    "AC": "AC", "AC2": "AC", "AC3": "AC", "AC4": "AC", "ACB": "AC"
-  }
-}
-```
+## Settings
+
+| Setting | `config.json` | |
+|---|---|---|
+| Songs, Videos | `audio_dir`, `video_dir` | where stashes land |
+| A folder for each Album | `album_folders` | |
+| Largest video size | `video_max_height` | `0` (Best), `2160`, `1440`, `1080` or `720` |
+| File name | `name_rule` | |
+| Other folders | `library_folders` | more folders the library lists |
+| Back up songs automatically | `ibroadcast_upload` | |
+| Delete from iBroadcast too | `ibroadcast_delete` | on by default |
+| Open at login | | the app's login item |
+
+Settings also shows whether the Stash buttons on YouTube are on: they are once
+a YouTube page has asked Magpie about its video.
 
 ## When something fails
 
@@ -245,13 +256,8 @@ video says what happened and offers the button that helps — **Try Again**,
 failed stash: if the message starts with `Saved to`, your local file is
 already on disk.
 
-To turn backup off, set this in `config.json`:
-
-```json
-{
-  "ibroadcast_upload": false
-}
-```
+To turn backup off, switch off **Back up songs automatically** in Settings
+(`ibroadcast_upload` in `config.json`).
 
 It's on by default. Until iBroadcast is connected, each stash says
 `not backed up`, so a missing backup never passes for a finished one.

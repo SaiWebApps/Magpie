@@ -9,7 +9,7 @@
 (function () {
   'use strict';
 
-  const FIELDS = [['title', 'Title'], ['artist', 'Artist'], ['album', 'Album'], ['track', 'Track']];
+  const FIELDS = [['title', 'Title'], ['artist', 'Artist'], ['album', 'Album']];
   const LABEL = Object.fromEntries(FIELDS);
 
   const CSS = `
@@ -45,7 +45,6 @@
       animation: spin .8s linear infinite; }
     @keyframes spin { to { transform: rotate(360deg); } }
     .wrap { position: relative; }
-    .track { width: 80px; }
     .picker { width: 100%; display: flex; justify-content: space-between; text-align: left; }
     .chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
     .chip { display: inline-flex; align-items: center; gap: 4px; background: var(--field); border-radius: 6px; padding: 3px 4px 3px 8px; }
@@ -101,10 +100,11 @@
   }
 
   function open(host, start) {
+    // A track number from YouTube is written into the file; it's never shown.
     const s = {
       url: (start && start.url) || '', format: 'mp3', playlist: false,
-      title: '', artist: '', album: '', track: '', entries: [],
-      typed: { title: false, artist: false, album: false, track: false },
+      title: '', artist: '', album: '', track: 0, entries: [],
+      typed: { title: false, artist: false, album: false },
       folder: null, folders: [], rule: [{ field: 'title' }], albumFolders: false,
       albums: [], artists: [], looking: 0, preview: { places: [], found_in: [] }, error: '', dupe: null,
     };
@@ -148,7 +148,7 @@
 
     function body() {
       const record = audio()
-        ? { title: s.title, artist: s.artist, album: s.album, track: Number(s.track) || 0 }
+        ? { title: s.title, artist: s.artist, album: s.album, track: s.track }
         : { title: s.title };
       const out = { url: s.url.trim(), format: s.format, playlist: s.playlist, folder: s.folder || undefined, record };
       if (s.playlist) out.entries = s.entries.map((e) => ({ url: e.url, title: e.title, track: e.track }));
@@ -204,7 +204,7 @@
             if (!s.typed.album && details.title) s.album = details.title;
           } else {
             for (const key of ['title', 'artist', 'album']) if (!s.typed[key] && details[key]) s[key] = details[key];
-            if (!s.typed.track && details.track) s.track = String(details.track);
+            s.track = details.track || 0;
           }
         }
       } catch (e) {
@@ -242,8 +242,7 @@
 
     function textField(key, opts) {
       const input = el('input', {
-        value: s[key], type: (opts && opts.type) || 'text', min: opts && opts.min, class: opts && opts.class,
-        'aria-label': LABEL[key], spellcheck: false, autocomplete: 'off',
+        value: s[key], 'aria-label': LABEL[key], spellcheck: false, autocomplete: 'off',
         oninput: () => { s[key] = input.value; s.typed[key] = true; schedulePreview(); if (opts && opts.suggest) suggest(); },
         onkeydown: (e) => {
           if (opts && opts.suggest && menu && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) { e.preventDefault(); moveHighlight(e.key === 'ArrowDown' ? 1 : -1); return; }
@@ -381,7 +380,6 @@
       if (audio()) {
         line('Artist', textField('artist', { suggest: () => s.artists }));
         line('Album', textField('album', { suggest: () => s.albums }));
-        if (!s.playlist) line('Track', textField('track', { type: 'number', min: 1, class: 'track' }));
       }
       if (s.playlist) {
         const list = el('div', { class: 'entries' });
@@ -415,7 +413,7 @@
       const again = focusKey && [...sheet.querySelectorAll('input')].find((n) => n.getAttribute('aria-label') === focusKey);
       if (again) {
         again.focus();
-        if (again.type === 'text') again.setSelectionRange(again.value.length, again.value.length);
+        again.setSelectionRange(again.value.length, again.value.length);
       }
     }
 

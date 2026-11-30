@@ -43,16 +43,18 @@ export type Library = {
   ibroadcast?: Account;
   counts: { songs: number; videos: number; paired: number; unpaired: number; missing: number };
   songs: Song[];
-  album_aliases?: Record<string, string>;
   sync_counts?: Record<string, number>;
 };
 
 export type Side = { title: string; album: string };
-export type SyncEntry = Song & { local: Side; tags: Side; remote: Side; local_track?: number; remote_track?: number };
+export type SyncEntry = Song & { local: Side; remote: Side };
 export type RemoteOnly = { ib_track_id: number; remote: Side & { artist: string; length: number } };
 
 export type StashRecord = { title: string; artist?: string; album?: string; track?: number };
 export type StashEntry = { url: string; title: string; track: number };
+
+/** What the song editor changes; the name rule makes the file name from it. */
+export type Details = { title: string; artist: string; album: string };
 
 export type Job = {
   id: string;
@@ -66,16 +68,13 @@ export type Job = {
   message: { type: "progress" | "done"; phase?: string; percent?: number; current?: number; total?: number;
     ok?: boolean; error?: string; action?: string };
 };
-export type GroupKey = "tags_out_of_date" | "renamed_in_ibroadcast" | "changed_on_mac" | "track_numbers" |
-  "not_in_ibroadcast" | "only_in_ibroadcast" | "missing";
+export type GroupKey = "renamed_in_ibroadcast" | "changed_on_mac" | "not_in_ibroadcast" | "only_in_ibroadcast" | "missing";
 
 export type SyncView = {
   counts: Record<string, number>;
   groups: {
-    tags_out_of_date: SyncEntry[];
     renamed_in_ibroadcast: SyncEntry[];
     changed_on_mac: SyncEntry[];
-    track_numbers: SyncEntry[];
     not_in_ibroadcast: Song[];
     only_in_ibroadcast: RemoteOnly[];
     missing: Song[];
@@ -90,11 +89,17 @@ export type IBroadcastState = {
   message: string;
 };
 
+export type RulePart = { field: "title" | "artist" | "album" } | { text: string };
+
+/** stash_buttons is read-only: whether a YouTube page's Stash button has talked to Magpie. */
 export type Settings = {
   ibroadcast_upload: boolean;
-  show_track_numbers: boolean;
-  album_aliases: Record<string, string>;
+  ibroadcast_delete: boolean;
+  name_rule: RulePart[];
+  album_folders: boolean;
   stash_format: "mp3" | "mp4";
+  video_max_height: number;
+  stash_buttons: boolean;
 };
 
 /** Magpie isn't answering yet. The app starts it again within seconds, so
@@ -164,10 +169,8 @@ export const api = {
   stash: (job: { url: string; format: "mp3" | "mp4"; playlist: boolean; folder?: string | null;
     record?: StashRecord; entries?: StashEntry[] }) =>
     call<Job>("POST", "/jobs", job),
-  rename: (id: number, name: string) =>
-    call<{ song: Song; previous_name: string }>("POST", "/library/rename", { id, name }),
-  setArtist: (id: number, artist: string) =>
-    call<{ song: Song; previous_artist: string }>("POST", "/library/artist", { id, artist }),
+  edit: (id: number, details: Details) =>
+    call<{ song: Song; previous: Details }>("POST", "/library/edit", { id, ...details }),
   move: (id: number, folder: string) =>
     call<{ song: Song; previous_folder: string }>("POST", "/library/move", { id, folder }),
   waveforms: () => call<{ waveforms: Record<string, string>; pending: number }>("GET", "/library/waveforms"),

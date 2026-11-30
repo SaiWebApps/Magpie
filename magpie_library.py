@@ -149,17 +149,9 @@ def _float(value):
         return 0.0
 
 
-def loose_titles(text):
-    """The forms of a title the loose match compares: the whole title and the
-    part after the first underscore (the album prefix), each without case or
-    repeated spaces."""
-    whole = " ".join(str(text or "").split()).casefold()
-    forms = {whole} if whole else set()
-    if "_" in whole:
-        rest = whole.split("_", 1)[1].strip()
-        if rest:
-            forms.add(rest)
-    return forms
+def loose_title(text):
+    """A title as the loose match compares it: without case or repeated spaces."""
+    return " ".join(str(text or "").split()).casefold()
 
 
 def peaks(samples, bars=WAVE_BARS):
@@ -462,10 +454,10 @@ class SongIndex:
         return counts
 
     def _pair_loosely(self, items, tracks, claimed):
-        """Pair what the exact passes left, by title without case, extra spaces
-        or the album prefix, when the lengths agree. A pair is made only when
-        the file has exactly one such track and the track exactly one such
-        file, so a guess never joins the wrong two."""
+        """Pair what the exact passes left, by title without case or extra
+        spaces, when the lengths agree. A pair is made only when the file has
+        exactly one such track and the track exactly one such file, so a
+        guess never joins the wrong two."""
         open_tracks = {tid: row for tid, row in tracks.items() if tid not in claimed}
 
         def close(item, row):
@@ -473,13 +465,13 @@ class SongIndex:
             return not mine or not theirs or abs(mine - theirs) <= LENGTH_SLACK
 
         def forms(item):
-            return set().union(*(loose_titles(n) for n in self._names(item)))
+            return {loose_title(n) for n in self._names(item)} - {""}
 
         candidates = {}
         for item in items:
             mine = forms(item)
             candidates[item.id] = {tid for tid, row in open_tracks.items()
-                                   if mine & loose_titles(row.get("title")) and close(item, row)}
+                                   if loose_title(row.get("title")) in mine and close(item, row)}
         suitors = {}
         for item_id, tids in candidates.items():
             for tid in tids:
@@ -630,13 +622,13 @@ class WaveformWorker:
 
 
 # ---------------------------------------------------------------------------
-# Editing: rename and delete in both places, and the Sync view
+# Editing: change and delete in both places, and the Sync view
 # ---------------------------------------------------------------------------
 
 class EditError(Exception):
-    """A rename, delete or sync action refused before anything changed. The
+    """An edit, delete or sync action refused before anything changed. The
     message is for the person using Magpie; action names the button that
-    helps (retry, refresh, locate, rename_again, show_in_finder)."""
+    helps (retry, refresh, locate, edit_again, show_in_finder)."""
 
     def __init__(self, message, action="retry"):
         super().__init__(message)
@@ -644,21 +636,29 @@ class EditError(Exception):
 
 
 class LibraryEditor:
-    """Rename, delete and sync songs on this computer and in iBroadcast.
+    """Change, delete and sync songs on this computer and in iBroadcast.
 
-    The local half of every action happens first and is checked on disk. The
-    iBroadcast half is confirmed from a fresh library download, never from
-    the reply alone, and its outcome is kept on the song as ib_state
-    ("synced", "unverified", "failed") with ib_message saying why.
+    A song's title, artist and album are the tags in its file; its file name
+    is made from them by the name rule. The local half of every action
+    happens first and is checked on disk. The iBroadcast half is confirmed
+    from a fresh library download, never from the reply alone, and its
+    outcome is kept on the song as ib_state ("synced", "unverified",
+    "failed") with ib_message saying why.
 
-    ib is the magpie_ibroadcast module; tags the magpie_tags module; settings()
-    returns (sanitize, aliases, ffmpeg path); audio_dir() the folder songs
-    downloaded from iBroadcast go to."""
+    ib is the magpie_ibroadcast module and tags the magpie_tags module.
+    ffmpeg() returns the ffmpeg to tag with; name_for(record) the file name
+    the name rule gives a {title, artist, album} record; audio_dir() the
+    folder songs downloaded from iBroadcast go to; backup_on() whether songs
+    are backed up automatically; delete_remote() whether deleting a song also
+    deletes its iBroadcast track."""
 
-    def __init__(self, index, ib, tags, settings, log=lambda m: None, audio_dir=None, backup_on=lambda: True):
-        self.index, self.ib, self.tags, self.settings, self.log = index, ib, tags, settings, log
+    def __init__(self, index, ib, tags, ffmpeg, name_for, log=lambda m: None, audio_dir=None,
+                 backup_on=lambda: True, delete_remote=lambda: True):
+        self.index, self.ib, self.tags, self.log = index, ib, tags, log
+        self.ffmpeg, self.name_for = ffmpeg, name_for
         self.audio_dir = audio_dir
-        self.backup_on = backup_on      # whether new songs are backed up to iBroadcast
+        self.backup_on = backup_on
+        self.delete_remote = delete_remote
         self.lastmodified = ""
         self.last_counts = {}
 
@@ -671,13 +671,11 @@ class LibraryEditor:
         return token
 
     def _remote(self, token):
-        """(tracks, albums) from a fresh library download, trashed rows left out."""
+        """(tracks, albums, artists) from a fresh library download, trashed rows left out."""
         library = self.ib.fetch_library(token)
-        tracks = {tid: row for tid, row in self.ib.decode_table(library.get("tracks")).items()
-                  if not row.get("trashed")}
-        albums = {aid: row for aid, row in self.ib.decode_table(library.get("albums")).items()
-                  if not row.get("trashed")}
-        return tracks, albums
+        return tuple({rid: row for rid, row in self.ib.decode_table(library.get(name)).items()
+                      if not row.get("trashed")}
+                     for name in ("tracks", "albums", "artists"))
 
     @staticmethod
     def _album_name(row, albums):
@@ -687,12 +685,13 @@ class LibraryEditor:
     def _artist_name(row, artists):
         return ((artists.get(_int(row.get("artist_id"))) or {}).get("name") or "").strip()
 
-    def _expected(self, stem):
-        """The title and album a file name means: the whole name, and the
-        part before the first underscore through the alias table."""
-        _, aliases, _ = self.settings()
-        album, title = self.tags.parse_name(stem, aliases)
-        return title, album or ""
+    @staticmethod
+    def _details(item):
+        """The title, artist and album a song's file holds. A file with no
+        title tag is titled by its name, as iBroadcast titles it."""
+        return {"title": (item.title or "").strip() or item.filepath.stem,
+                "artist": (item.artist or "").strip(),
+                "album": (item.album or "").strip()}
 
     def _item(self, song_id):
         item = self.index.get(song_id)
@@ -700,17 +699,13 @@ class LibraryEditor:
             raise EditError("That song is no longer in the list.", "refresh")
         return item
 
-    def _retag(self, item, title, album):
-        """A name with no album part leaves the
-        file's own album tag as it is."""
-        _, _, ffmpeg = self.settings()
+    def _write_tags(self, item, tags):
+        """An empty value clears that tag."""
         path = item.filepath
-        tags = {"title": title, **({"album": album} if album else {})}
-        if not self.tags.set_tags(path, tags, ffmpeg):
+        if not self.tags.set_tags(path, tags, self.ffmpeg()):
             raise EditError(f"Magpie couldn't update the details stored in “{path.stem}”. Nothing was changed.")
-        item.title = title
-        if album:
-            item.album = album
+        for key, value in tags.items():
+            setattr(item, key, value)
         item["md5"] = file_md5(path)
         item["size"] = path.stat().st_size
 
@@ -718,51 +713,57 @@ class LibraryEditor:
         item["ib_state"] = state
         item["ib_message"] = message
         item["ib_action"] = action
-        if remote is not None:   # the values both sides now agree on
+        if remote is not None:   # the title and album both sides now agree on
             item["ib_title"], item["ib_album"] = remote
         item.store()
 
     # ---- pushing to iBroadcast ----
 
-    def push(self, items, token=None, track_numbers=False):
-        """Send each song's file-name title and album to its iBroadcast track
+    def push(self, items, token=None):
+        """Send each song's title, artist and album to its iBroadcast track
         with update_track, then confirm from a fresh download.
 
-        A song whose album exists in iBroadcast is moved into it by album_id.
-        A song whose album does not exist yet is sent the album name alone;
-        the confirmation shows whether iBroadcast accepted that."""
+        A track moves to an artist or album by id, so one iBroadcast doesn't
+        have yet is created first. An empty artist or album leaves
+        iBroadcast's as it is."""
         try:
-            self._push(items, token, track_numbers)
+            self._push(items, token)
         except self.ib.IBroadcastError as exc:
             self.log(f"library: push failed: {exc} ({getattr(exc, 'detail', '')})")
             for item in items:
                 self._mark(item, "failed", str(exc), action=exc.action)
 
-    def _push(self, items, token=None, track_numbers=False):
+    def _push(self, items, token=None):
         token = token or self._token()
-        tracks, albums = self._remote(token)
-        album_ids = {}
+        tracks, albums, artists = self._remote(token)
+        album_ids, artist_ids = {}, {}
         for aid, row in sorted(albums.items()):
             album_ids.setdefault((row.get("name") or "").strip(), aid)
+        for aid, row in sorted(artists.items()):
+            artist_ids.setdefault((row.get("name") or "").strip(), aid)
         rows, wanted = [], {}
         for item in items:
             tid = _int(item.get("ib_track_id"))
             if not tid or tid not in tracks:
                 self._mark(item, "failed", "This song isn't in iBroadcast anymore.", action="upload")
                 continue
-            title, album = self._expected(item.filepath.stem)
+            mine = self._details(item)
+            theirs = tracks[tid]
             row = {"file_id": tid}
-            if (tracks[tid].get("title") or "").strip() != title:
-                row["title"] = title
-            if album and self._album_name(tracks[tid], albums) != album:
-                if album not in album_ids:
-                    album_ids[album] = self.ib.create_album(album, _int(tracks[tid].get("artist_id")), token)
-                    self.log(f"library: created the iBroadcast album {album!r}")
-                row["album_id"] = album_ids[album]
-                row["album"] = album
-            if track_numbers and _int(item.track) != _int(tracks[tid].get("track")):
-                row["track_no"] = _int(item.track)
-            wanted[tid] = (item, title, album)
+            if (theirs.get("title") or "").strip() != mine["title"]:
+                row["title"] = mine["title"]
+            if mine["artist"] and self._artist_name(theirs, artists) != mine["artist"]:
+                if mine["artist"] not in artist_ids:
+                    artist_ids[mine["artist"]] = self.ib.create_artist(mine["artist"], token)
+                    self.log(f"library: created the iBroadcast artist {mine['artist']!r}")
+                row["artist_id"], row["artist"] = artist_ids[mine["artist"]], mine["artist"]
+            if mine["album"] and self._album_name(theirs, albums) != mine["album"]:
+                if mine["album"] not in album_ids:
+                    owner = row.get("artist_id") or _int(theirs.get("artist_id"))
+                    album_ids[mine["album"]] = self.ib.create_album(mine["album"], owner, token)
+                    self.log(f"library: created the iBroadcast album {mine['album']!r}")
+                row["album_id"], row["album"] = album_ids[mine["album"]], mine["album"]
+            wanted[tid] = (item, mine)
             if len(row) > 1:
                 rows.append(row)
         if rows:
@@ -771,83 +772,66 @@ class LibraryEditor:
                 self.ib.update_tracks(rows, token)
             except self.ib.IBroadcastError as exc:
                 self.log(f"library: update_track failed: {exc} ({getattr(exc, 'detail', '')})")
-                for item, _, _ in wanted.values():
+                for item, _ in wanted.values():
                     self._mark(item, "failed", str(exc), action=exc.action)
                 return
-        tracks, albums = self._remote(token)
-        for tid, (item, title, album) in wanted.items():
+        tracks, albums, artists = self._remote(token)
+        for tid, (item, mine) in wanted.items():
             row = tracks.get(tid) or {}
-            got = ((row.get("title") or "").strip(), self._album_name(row, albums))
-            if got[0] == title and (not album or got[1] == album):
-                self._mark(item, "synced", "", got)
+            title, album, artist = ((row.get("title") or "").strip(), self._album_name(row, albums),
+                                    self._artist_name(row, artists))
+            if (title == mine["title"] and (not mine["album"] or album == mine["album"])
+                    and (not mine["artist"] or artist == mine["artist"])):
+                self._mark(item, "synced", "", (title, album))
             else:
                 self._mark(item, "unverified",
-                           f"iBroadcast still shows “{got[0]}” in the album “{got[1] or 'No album'}”.", action="send")
+                           f"iBroadcast still shows “{title}” by {artist or 'no artist'} "
+                           f"in the album “{album or 'No album'}”.", action="send")
 
-    # ---- rename ----
+    # ---- title, artist and album ----
 
-    def rename(self, song_id, new_name, push=True):
-        sanitize, _, _ = self.settings()
+    def edit(self, song_id, title, artist, album, push=True):
+        """Write a song's title, artist and album into its file, rename the
+        file by the name rule, and send the change to its iBroadcast track.
+
+        A video keeps its contents: only its name changes, from its title."""
+        details = {"title": str(title or "").strip(), "artist": str(artist or "").strip(),
+                   "album": str(album or "").strip()}
         with self.index.lock:
             item = self._item(song_id)
             path = item.filepath
             if _int(item.get("missing")) or not path.is_file():
                 raise EditError(f"“{path.stem}” isn't in its folder anymore.", "locate")
-            stem = sanitize(new_name or "")
+            if not details["title"]:
+                raise EditError("A song needs a title.", "edit_again")
+            video = is_video(path)
+            previous = self._details(item)
+            stem = self.name_for({"title": details["title"]} if video else details)
             dest = path.with_name(stem + path.suffix)
-            if dest != path and dest.exists():
+            if dest != path and dest.exists() and not os.path.samefile(dest, path):
                 raise EditError(f"There's already a song called “{stem}” in {path.parent.name}. "
-                                "Choose another name.", "rename_again")
-            previous = path.stem
-            title, album = self._expected(stem)
+                                "Choose another title.", "edit_again")
             if dest != path:
                 os.rename(path, dest)
                 item.path = str(dest)
             try:
-                if not is_video(dest):    # a video keeps its own details; only its name changes
-                    self._retag(item, title, album)
+                if video:
+                    item.title = details["title"]
+                else:
+                    self._write_tags(item, details)
             except EditError:
                 if dest != path:
                     os.rename(dest, path)
                     item.path = str(path)
                 raise
             item.store()
-            self.log(f"library: renamed {previous} -> {stem}")
+            self.log(f"library: edited {path.stem}: {previous} -> {details}, named {stem}")
             if push and item.get("pair_state") == "paired":
                 self._mark(item, "sending")
                 self.push([item])
             elif push:
                 self.back_up_edited(item)
-            return {"song": self.index.song(item), "previous_name": previous}
-
-    # ---- artist ----
-
-    def set_artist(self, song_id, artist):
-        artist = (artist or "").strip()
-        with self.index.lock:
-            item = self._item(song_id)
-            path = item.filepath
-            if _int(item.get("missing")) or not path.is_file():
-                raise EditError(f"“{path.stem}” isn't in its folder anymore.", "locate")
-            previous = item.artist or ""
-            _, _, ffmpeg = self.settings()
-            if not self.tags.set_tags(path, {"artist": artist}, ffmpeg):
-                raise EditError(f"Magpie couldn't change the artist stored in “{path.stem}”. Nothing was changed.")
-            item.artist = artist
-            item["md5"] = file_md5(path)
-            item["size"] = path.stat().st_size
-            item.store()
-            self.log(f"library: artist of {path.stem}: {previous!r} -> {artist!r}")
-            if item.get("pair_state") == "paired":
-                self._mark(item, "sending")
-                try:
-                    self._push_artist(item, artist)
-                except self.ib.IBroadcastError as exc:
-                    self.log(f"library: artist push failed: {exc} ({getattr(exc, 'detail', '')})")
-                    self._mark(item, "failed", str(exc), action=exc.action)
-            else:
-                self.back_up_edited(item)
-            return {"song": self.index.song(item), "previous_artist": previous}
+            return {"song": self.index.song(item), "previous": previous}
 
     # ---- folder ----
 
@@ -868,7 +852,7 @@ class LibraryEditor:
             if dest != path:
                 if dest.exists():
                     raise EditError(f"There's already a song called “{path.stem}” in {folder.name}. "
-                                    "Rename one of them first.", "none")
+                                    "Change one of their titles first.", "none")
                 shutil.move(str(path), str(dest))
                 item.path = str(dest)
             item["magpie_folder"] = str(library_folder)
@@ -882,37 +866,14 @@ class LibraryEditor:
         self._mark(item, "uploading")
         threading.Thread(target=self._upload_ids, args=([item.id],), name="magpie-upload", daemon=True).start()
 
-    def _push_artist(self, item, artist):
-        token = self._token()
-        library = self.ib.fetch_library(token)
-        tracks = self.ib.decode_table(library.get("tracks"))
-        artists = self.ib.decode_table(library.get("artists"))
-        tid = _int(item.get("ib_track_id"))
-        if tid not in tracks or tracks[tid].get("trashed"):
-            self._mark(item, "failed", "This song isn't in iBroadcast anymore.", action="upload")
-            return
-        if self._artist_name(tracks[tid], artists) == artist:
-            self._mark(item, "synced")
-            return
-        artist_id = next((aid for aid, row in sorted(artists.items())
-                          if (row.get("name") or "").strip() == artist), None)
-        if artist_id is None:
-            artist_id = self.ib.create_artist(artist, token)
-            self.log(f"library: created the iBroadcast artist {artist!r}")
-        self.ib.update_tracks([{"file_id": tid, "artist_id": artist_id, "artist": artist}], token)
-        library = self.ib.fetch_library(token)
-        row = self.ib.decode_table(library.get("tracks")).get(tid) or {}
-        got = self._artist_name(row, self.ib.decode_table(library.get("artists")))
-        if got == artist:
-            self._mark(item, "synced")
-        else:
-            self._mark(item, "unverified", f"iBroadcast still shows the artist “{got or 'none'}”.", action="artist")
-
     # ---- delete ----
 
     def delete(self, song_ids):
-        """A song whose iBroadcast half fails
-        stays listed as failed, with its file already in the Trash."""
+        """Move songs' files to the Trash, and delete their iBroadcast tracks
+        for good when delete_remote() says so. A song whose iBroadcast half
+        fails stays listed as failed, with its file already in the Trash.
+        Without the iBroadcast half, its track stays and shows as only in
+        iBroadcast."""
         from send2trash import send2trash
 
         with self.index.lock:
@@ -935,7 +896,7 @@ class LibraryEditor:
                 item["ib_state"], item["ib_message"] = "deleting", ""
                 item.store()
                 items.append(item)
-            paired = [i for i in items if _int(i.get("ib_track_id"))]
+            paired = [i for i in items if _int(i.get("ib_track_id"))] if self.delete_remote() else []
             paired_ids = {i.id for i in paired}
             results = {}
             if paired:
@@ -943,7 +904,7 @@ class LibraryEditor:
                     token = self._token()
                     ids = [_int(i.get("ib_track_id")) for i in paired]
                     self.ib.delete_tracks(ids, token)
-                    tracks, _ = self._remote(token)
+                    tracks, _, _ = self._remote(token)
                     for item in paired:
                         if _int(item.get("ib_track_id")) in tracks:
                             self._mark(item, "failed", "iBroadcast didn't delete this song.", action="retry")
@@ -964,29 +925,21 @@ class LibraryEditor:
 
     # ---- the Sync view ----
 
-    def sync_view(self, include_track_numbers=False):
+    def sync_view(self):
         """Every difference between the folders and iBroadcast, by track id.
 
         Groups and the action each offers:
-          tags_out_of_date      the file's tags disagree with its name: fix_tags
-          renamed_in_ibroadcast iBroadcast's title or album changed: use_ibroadcast_name
-          changed_on_mac        the file's name changed: send
+          renamed_in_ibroadcast iBroadcast's title or album changed: use_ibroadcast
+          changed_on_mac        the file's title or album changed: send
           not_in_ibroadcast     no track paired: upload
           only_in_ibroadcast    a track no file is paired with: delete_remote
-          missing               the file is gone: delete
-          track_numbers         only the track number differs: send_track_numbers
-        The track_numbers group is filled only when include_track_numbers is
-        set; otherwise those songs count as matching."""
+          missing               the file is gone: delete"""
         token = self._token()
-        library = self.ib.fetch_library(token)
-        tracks = {tid: row for tid, row in self.ib.decode_table(library.get("tracks")).items()
-                  if not row.get("trashed")}
-        albums = self.ib.decode_table(library.get("albums"))
-        artists = self.ib.decode_table(library.get("artists"))
+        tracks, albums, artists = self._remote(token)
         md5s = self.ib.library_md5s(token)
-        groups = {key: [] for key in ("tags_out_of_date", "renamed_in_ibroadcast", "changed_on_mac",
-                                      "track_numbers", "not_in_ibroadcast", "only_in_ibroadcast", "missing")}
-        claimed, matching, track_numbers = set(), 0, 0
+        groups = {key: [] for key in ("renamed_in_ibroadcast", "changed_on_mac", "not_in_ibroadcast",
+                                      "only_in_ibroadcast", "missing")}
+        claimed, matching = set(), 0
         with self.index.lock:
             for item in self.index._items():
                 if is_video(item.filepath):
@@ -1002,27 +955,17 @@ class LibraryEditor:
                 if song["pair_state"] != "paired" or row is None:
                     groups["not_in_ibroadcast"].append(song)
                     continue
-                title, album = self._expected(item.filepath.stem)
+                mine = self._details(item)
                 remote = ((row.get("title") or "").strip(), self._album_name(row, albums))
-                entry = {**song, "local": {"title": title, "album": album},
-                         "tags": {"title": item.title or "", "album": item.album or ""},
+                entry = {**song, "local": {"title": mine["title"], "album": mine["album"]},
                          "remote": {"title": remote[0], "album": remote[1]}}
-                if remote[0] != title or (album and remote[1] != album):
+                if remote[0] != mine["title"] or (mine["album"] and remote[1] != mine["album"]):
                     baseline = (item.get("ib_title"), item.get("ib_album"))
                     if baseline[0] is not None:
                         in_ibroadcast = remote != tuple(baseline)
                     else:            # no record yet: unchanged bytes mean the edit was made there
                         in_ibroadcast = item.get("md5") in md5s
                     groups["renamed_in_ibroadcast" if in_ibroadcast else "changed_on_mac"].append(entry)
-                elif (item.title or "") != title or (album and (item.album or "") != album):
-                    groups["tags_out_of_date"].append(entry)
-                elif _int(item.track) != _int(row.get("track")):
-                    track_numbers += 1
-                    if include_track_numbers:
-                        groups["track_numbers"].append({**entry, "local_track": _int(item.track),
-                                                        "remote_track": _int(row.get("track"))})
-                    else:
-                        matching += 1
                 else:
                     matching += 1
                     if item.get("ib_title") is None:
@@ -1035,19 +978,18 @@ class LibraryEditor:
                                              "length": _float(row.get("length"))}}
              for tid, row in tracks.items() if tid not in claimed),
             key=lambda e: e["remote"]["title"].casefold())
-        counts = {"matching": matching, "track_numbers_only": track_numbers,
-                  **{key: len(value) for key, value in groups.items()}}
-        counts["to_review"] = sum(counts[k] for k in groups if k != "track_numbers")
+        counts = {"matching": matching, **{key: len(value) for key, value in groups.items()}}
+        counts["to_review"] = sum(len(value) for value in groups.values())
         self.last_counts = counts
         return {"counts": counts, "groups": groups}
 
     def apply(self, action, ids):
         """Resolve Sync view entries. ids are song ids, or track ids for
-        delete_remote. Returns {id: outcome}."""
+        delete_remote and download. Returns {id: outcome}."""
         if action == "delete_remote":
             token = self._token()
             self.ib.delete_tracks(ids, token)
-            tracks, _ = self._remote(token)
+            tracks, _, _ = self._remote(token)
             return {tid: {"deleted": int(tid) not in tracks} for tid in ids}
         if action == "delete":
             return self.delete(ids)
@@ -1056,38 +998,29 @@ class LibraryEditor:
         outcomes = {}
         with self.index.lock:
             items = [self._item(i) for i in ids]
-            if action == "fix_tags":
-                for item in items:
-                    title, album = self._expected(item.filepath.stem)
-                    try:
-                        self._retag(item, title, album)
-                        item.store()
-                        outcomes[item.id] = {"ok": True}
-                    except EditError as exc:
-                        outcomes[item.id] = {"ok": False, "error": str(exc), "action": exc.action}
-            elif action == "use_ibroadcast_name":
+            if action == "use_ibroadcast":
                 token = self._token()
-                tracks, albums = self._remote(token)
+                tracks, albums, _ = self._remote(token)
                 for item in items:
                     row = tracks.get(_int(item.get("ib_track_id"))) or {}
-                    name = (row.get("title") or "").strip()
-                    if not name:
+                    title = (row.get("title") or "").strip()
+                    if not title:
                         outcomes[item.id] = {"ok": False,
-                                             "error": "iBroadcast has no name for this song, so it wasn't renamed."}
+                                             "error": "iBroadcast has no title for this song, so nothing was changed."}
                         continue
+                    mine = self._details(item)
+                    album = self._album_name(row, albums) or mine["album"]
                     try:
-                        self.rename(item.id, name, push=False)
+                        self.edit(item.id, title, mine["artist"], album, push=False)
                     except EditError as exc:
                         outcomes[item.id] = {"ok": False, "error": str(exc), "action": exc.action}
                         continue
-                    item = self.index.get(item.id)
-                    self._mark(item, "synced", "", (name, self._album_name(row, albums)))
+                    self._mark(self.index.get(item.id), "synced", "", (title, self._album_name(row, albums)))
                     outcomes[item.id] = {"ok": True}
-            elif action in ("send", "send_track_numbers"):
+            elif action == "send":
                 for item in items:
                     self._mark(item, "sending")
-                self.push(items, track_numbers=action == "send_track_numbers")
-                outcomes = {}
+                self.push(items)
                 for i in items:
                     now = self.index.get(i.id)
                     outcomes[i.id] = {"ok": now.get("ib_state") == "synced",
@@ -1137,7 +1070,7 @@ class LibraryEditor:
 
     def retry_waiting(self, actions=("connect_ibroadcast", "retry")):
         """Carry out work that failed because iBroadcast wasn't connected or
-        reachable: back up, rename in iBroadcast, or finish deleting."""
+        reachable: back up, send changed details, or finish deleting."""
         with self.index.lock:
             waiting = [i for i in self.index._items()
                        if i.get("ib_state") in ("failed", "unverified") and i.get("ib_action") in actions]
@@ -1166,26 +1099,27 @@ class LibraryEditor:
     # ---- bringing a song from iBroadcast to this Mac ----
 
     def download(self, track_ids):
-        """iBroadcast streams at the account's bitrate, not the file as
-        uploaded. Returns {track id: {"ok": ...}}."""
+        """Save iBroadcast tracks into the audio folder, named by the name rule
+        and tagged with their title, artist, album and track number.
+        iBroadcast streams at the account's bitrate, not the file as uploaded.
+        Returns {track id: {"ok": ...}}."""
         folder = self.audio_folder()
         token = self._token()
-        library = self.ib.fetch_library(token)
-        tracks = self.ib.decode_table(library.get("tracks"))
-        albums = self.ib.decode_table(library.get("albums"))
-        sanitize, _, _ = self.settings()
+        tracks, albums, artists = self._remote(token)
         with self.index.lock:
             claimed = {_int(i.get("ib_track_id")) for i in self.index._items()}
         outcomes = {}
         for tid in (int(t) for t in track_ids):
             row = tracks.get(tid)
-            if row is None or row.get("trashed"):
+            if row is None:
                 outcomes[tid] = {"ok": False, "error": "This song isn't in iBroadcast anymore.", "action": "refresh"}
                 continue
             if tid in claimed:
                 outcomes[tid] = {"ok": False, "error": "This song is already on this Mac.", "action": "refresh"}
                 continue
-            stem = sanitize((row.get("title") or "").strip() or f"iBroadcast {tid}")
+            details = {"title": (row.get("title") or "").strip() or f"iBroadcast {tid}",
+                       "artist": self._artist_name(row, artists), "album": self._album_name(row, albums)}
+            stem = self.name_for(details)
             dest = Path(folder) / f"{stem}.mp3"
             if dest.exists():
                 outcomes[tid] = {"ok": False, "action": "none",
@@ -1199,13 +1133,13 @@ class LibraryEditor:
                 continue
             with self.index.lock:
                 item = self.index.find(dest) or self.index._add(dest, folder)
-                title, album = self._expected(stem)
+                tags = dict(details, **({"track": _int(row.get("track"))} if _int(row.get("track")) else {}))
                 try:
-                    self._retag(item, title, album)
+                    self._write_tags(item, tags)
                 except EditError as exc:
                     self.log(f"library: downloaded {stem} but could not tag it: {exc}")
                 item["ib_track_id"], item["pair_state"] = tid, "paired"
-                self._mark(item, "synced", "", ((row.get("title") or "").strip(), self._album_name(row, albums)))
+                self._mark(item, "synced", "", (details["title"], details["album"]))
             self.log(f"library: downloaded iBroadcast track {tid} to {dest}")
             outcomes[tid] = {"ok": True}
         return outcomes

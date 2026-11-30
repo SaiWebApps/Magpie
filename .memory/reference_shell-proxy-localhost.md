@@ -22,3 +22,10 @@ The user's browser path (Tampermonkey `GM_xmlhttpRequest` → `127.0.0.1`) does 
 proxy — the server log proves browser requests arrive and complete. So **verify streaming/chunked
 behavior in the browser**, not via shell curl. Pure-logic unit checks (framing bytes, parsing)
 and `make status`/health are still fine.
+
+**Deploys inherit the proxy.** `make install` (its `open Magpie.app`) run from this shell hands
+`HTTP(S)_PROXY=http://localhost:7319` to the app and so to the server, which then can't reach
+iBroadcast ("Connection refused" on oauth.ibroadcast.com in magpie.log). After `make install`,
+relaunch without them: `osascript -e 'quit app "Magpie"'; env -u HTTP_PROXY -u HTTPS_PROXY -u
+http_proxy -u https_proxy -u ALL_PROXY -u all_proxy -u NO_PROXY -u no_proxy open
+/Applications/Magpie.app`, then check `ps eww` on the server pid shows no proxy vars.

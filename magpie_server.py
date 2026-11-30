@@ -26,15 +26,16 @@ Endpoints:
   POST /folders/default   — make a listed folder the audio or video default
   GET  /library           — every indexed song with its iBroadcast pairing
   POST /library/pair      — pair unpaired songs with iBroadcast tracks now
-  POST /library/rename    — rename a song's file, tags and iBroadcast track
-  POST /library/artist    — change a song's artist in its file and in iBroadcast
+  POST /library/edit      — change a song's title, artist and album: its tags, its file
+                            name (by the name rule) and its iBroadcast track
   POST /library/move      — move a song's file into another folder
-  POST /library/delete    — Trash songs' files and delete their tracks for good
+  POST /library/delete    — Trash songs' files, and delete their tracks for good
+                            when "Delete from iBroadcast too" is on
   POST /library/backup    — back up one song to iBroadcast now
   GET  /library/waveforms — every song's waveform read so far, and how many wait
   GET  /library/sync      — every difference between the folders and iBroadcast
-  POST /library/sync/apply — resolve differences: fix_tags, use_ibroadcast_name,
-                            send, upload, delete, delete_remote, download
+  POST /library/sync/apply — resolve differences: use_ibroadcast, send, upload,
+                            delete, delete_remote, download
 
 Downloads run as jobs (magpie_jobs.py), so closing the page that started one
 does not stop it, and jobs unfinished at shutdown resume on the next start.
@@ -117,7 +118,9 @@ DEFAULT_IBROADCAST_UPLOAD = True
 # in the config to force one (see `yt-dlp --extractor-args help`).
 DEFAULT_YT_PLAYER_CLIENT = ""
 
-DEFAULT_ALBUM_ALIASES = magpie_tags.DEFAULT_ALBUM_ALIASES
+# "Largest video size": the tallest video a stash downloads, 0 for the best
+# YouTube has.
+VIDEO_HEIGHTS = (0, 2160, 1440, 1080, 720)
 
 LOG_PATH = DIRS.log_file
 TOKEN_PATH = DIRS.server_token
@@ -218,15 +221,13 @@ def _coerce_str(value, default: str) -> str:
     return value.strip() if isinstance(value, str) and value.strip() else default
 
 
-def _coerce_aliases(value, default: dict) -> dict:
-    if not isinstance(value, dict):
-        return default
-    clean = {str(k): str(v) for k, v in value.items()
-             if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()}
-    return clean or default
+def _coerce_height(value):
+    return value if value in VIDEO_HEIGHTS and not isinstance(value, bool) else 0
 
 
-RECORD_FIELDS = ("title", "artist", "album", "track")
+# What the name rule can build a file name from. A track number is written
+# into the file when Magpie knows one, but never names it.
+RULE_FIELDS = ("title", "artist", "album")
 DEFAULT_NAME_RULE = [{"field": "title"}]
 MAX_RULE_PARTS = 12
 MAX_RULE_TEXT = 20
@@ -241,7 +242,7 @@ def _coerce_rule(value, default):
     for part in value:
         if not isinstance(part, dict) or len(part) != 1:
             return default
-        if part.get("field") in RECORD_FIELDS:
+        if part.get("field") in RULE_FIELDS:
             rule.append({"field": part["field"]})
         elif isinstance(part.get("text"), str):
             text = "".join(c for c in part["text"] if c not in UNUSABLE_IN_NAMES and ord(c) >= 32)
@@ -273,13 +274,13 @@ def _config_defaults():
         "audio_dir": DEFAULT_AUDIO_DIR,
         "video_dir": DEFAULT_VIDEO_DIR,
         "ibroadcast_upload": DEFAULT_IBROADCAST_UPLOAD,
+        "ibroadcast_delete": True,
         "youtube_player_client": DEFAULT_YT_PLAYER_CLIENT,
-        "album_aliases": dict(DEFAULT_ALBUM_ALIASES),
         "library_folders": [],
-        "show_track_numbers": False,
         "name_rule": [dict(part) for part in DEFAULT_NAME_RULE],
         "album_folders": False,
         "stash_format": "mp3",
+        "video_max_height": 0,
     }
 
 
@@ -310,15 +311,14 @@ def load_config():
         "video_dir": _coerce_dir(data.get("video_dir"), DEFAULT_VIDEO_DIR),
         "ibroadcast_upload": _coerce_bool(data.get("ibroadcast_upload"),
                                           DEFAULT_IBROADCAST_UPLOAD),
+        "ibroadcast_delete": _coerce_bool(data.get("ibroadcast_delete"), True),
         "youtube_player_client": _coerce_str(data.get("youtube_player_client"),
                                              DEFAULT_YT_PLAYER_CLIENT),
-        "album_aliases": _coerce_aliases(data.get("album_aliases"),
-                                         dict(DEFAULT_ALBUM_ALIASES)),
         "library_folders": _coerce_folders(data.get("library_folders")),
-        "show_track_numbers": _coerce_bool(data.get("show_track_numbers"), False),
         "name_rule": _coerce_rule(data.get("name_rule"), [dict(part) for part in DEFAULT_NAME_RULE]),
         "album_folders": _coerce_bool(data.get("album_folders"), False),
         "stash_format": _coerce_format(data.get("stash_format"), "mp3"),
+        "video_max_height": _coerce_height(data.get("video_max_height")),
     }
 
 
@@ -444,28 +444,28 @@ def set_default_folder(kind, path_text):
 def settings_view():
     config = load_config()
     return {"ibroadcast_upload": config["ibroadcast_upload"],
-            "show_track_numbers": config["show_track_numbers"],
-            "album_aliases": config["album_aliases"],
+            "ibroadcast_delete": config["ibroadcast_delete"],
             "name_rule": config["name_rule"],
             "album_folders": config["album_folders"],
-            "stash_format": config["stash_format"]}
+            "stash_format": config["stash_format"],
+            "video_max_height": config["video_max_height"],
+            "stash_buttons": DIRS.stash_buttons_seen.exists()}
 
 
 def save_settings(body):
     with _CONFIG_LOCK:
         raw = read_config_file()
-        for key in ("ibroadcast_upload", "show_track_numbers", "album_folders"):
+        for key in ("ibroadcast_upload", "ibroadcast_delete", "album_folders"):
             if isinstance(body.get(key), bool):
                 raw[key] = body[key]
-        if isinstance(body.get("album_aliases"), dict):
-            raw["album_aliases"] = {str(k).strip(): str(v).strip() for k, v in body["album_aliases"].items()
-                                    if str(k).strip() and str(v).strip()}
         if "name_rule" in body:
             rule = _coerce_rule(body["name_rule"], None)
             if rule is not None:
                 raw["name_rule"] = rule
         if body.get("stash_format") in ("mp3", "mp4"):
             raw["stash_format"] = body["stash_format"]
+        if body.get("video_max_height") in VIDEO_HEIGHTS and not isinstance(body.get("video_max_height"), bool):
+            raw["video_max_height"] = body["video_max_height"]
         write_config_file(raw)
     dlog(f"settings: {body}")
     return settings_view()
@@ -476,6 +476,18 @@ def library_folder_for(folder, config):
         if folder == listed or listed in folder.parents:
             return listed
     return None
+
+
+def mark_stash_buttons_seen():
+    """Only a Stash button asks GET /jobs?url=, once per YouTube page it is on."""
+    seen = DIRS.stash_buttons_seen
+    if seen.exists():
+        return
+    try:
+        seen.write_text(datetime.datetime.now().isoformat(timespec="seconds"), encoding="utf-8")
+        dlog("stash buttons: first request from a YouTube page")
+    except OSError as exc:
+        dlog(f"stash buttons: could not note the first request: {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -499,8 +511,6 @@ def clean_record(raw):
 
 
 def field_text(record, field):
-    if field == "track":
-        return f"{record['track']:02d}" if record.get("track") else ""
     return record.get(field) or ""
 
 
@@ -648,8 +658,13 @@ def library_pair():
     return LIBRARY.pair(magpie_ibroadcast.fetch_library(token), magpie_ibroadcast.library_md5s(token))
 
 
-def editor_settings():
-    return sanitize, load_config()["album_aliases"], str(magpie_tools.tool_paths()["ffmpeg"])
+def library_name_for(record):
+    """A song's file name from its title, artist and album, by the name rule."""
+    return file_name(load_config()["name_rule"], record)
+
+
+def library_ffmpeg():
+    return str(magpie_tools.tool_paths()["ffmpeg"])
 
 
 def waveform_ffmpeg():
@@ -665,9 +680,11 @@ def start_library():
         dlog(f"library: unavailable ({magpie_library.MISSING_REASON})")
         return
     LIBRARY = magpie_library.SongIndex(log=dlog)
-    EDITOR = magpie_library.LibraryEditor(LIBRARY, magpie_ibroadcast, magpie_tags, editor_settings, dlog,
+    EDITOR = magpie_library.LibraryEditor(LIBRARY, magpie_ibroadcast, magpie_tags,
+                                          ffmpeg=library_ffmpeg, name_for=library_name_for, log=dlog,
                                           audio_dir=lambda: load_config()["audio_dir"],
-                                          backup_on=lambda: load_config()["ibroadcast_upload"])
+                                          backup_on=lambda: load_config()["ibroadcast_upload"],
+                                          delete_remote=lambda: load_config()["ibroadcast_delete"])
     WAVEFORMS = magpie_library.WaveformWorker(LIBRARY, waveform_ffmpeg, dlog)
     LIBRARY.on_change = WAVEFORMS.poke
     WAVEFORMS.start()
@@ -744,7 +761,6 @@ def ensure_config_file():
                 "video_dir": str(DEFAULT_VIDEO_DIR),
                 "ibroadcast_upload": DEFAULT_IBROADCAST_UPLOAD,
                 "youtube_player_client": DEFAULT_YT_PLAYER_CLIENT,
-                "album_aliases": dict(DEFAULT_ALBUM_ALIASES),
             }, f, indent=2)
             f.write("\n")
         dlog(f"wrote default config to {CONFIG_PATH}")
@@ -926,6 +942,8 @@ def yt_dlp_base(tools, config):
 
 def download_argv(tools, config, url, output_template, is_audio, extra=()):
     format_args = ["-x", "--audio-format", "mp3"] if is_audio else ["--merge-output-format", "mp4"]
+    if not is_audio and config["video_max_height"]:
+        format_args += ["-S", f"res:{config['video_max_height']}"]
     return [*yt_dlp_base(tools, config),
             "--newline", "--progress",
             "--progress-template", DOWNLOAD_TEMPLATE,
@@ -1103,8 +1121,7 @@ class MagpieHandler(BaseHTTPRequestHandler):
             self._handle_folders_post(self.path)
         elif self.path == "/library/pair":
             self._handle_library_pair()
-        elif self.path in ("/library/rename", "/library/artist", "/library/move", "/library/delete",
-                           "/library/sync/apply"):
+        elif self.path in ("/library/edit", "/library/move", "/library/delete", "/library/sync/apply"):
             self._handle_library_edit(self.path)
         elif self.path == "/ibroadcast/connect":
             if self._json_body() is not None:
@@ -1162,9 +1179,8 @@ class MagpieHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "not found"})
 
     def _handle_library_edit(self, path):
-        """POST /library/rename {id, name}, /library/artist {id, artist},
-        /library/move {id, folder}, /library/delete {ids}, and
-        /library/sync/apply {action, ids}."""
+        """POST /library/edit {id, title, artist, album}, /library/move {id, folder},
+        /library/delete {ids}, and /library/sync/apply {action, ids}."""
         body = self._json_body()
         if body is None:
             return
@@ -1172,10 +1188,8 @@ class MagpieHandler(BaseHTTPRequestHandler):
             self._send_json(503, user_error(magpie_library.UNAVAILABLE, "restart"))
             return
         try:
-            if path == "/library/rename":
-                result = EDITOR.rename(body.get("id"), body.get("name"))
-            elif path == "/library/artist":
-                result = EDITOR.set_artist(body.get("id"), body.get("artist"))
+            if path == "/library/edit":
+                result = EDITOR.edit(body.get("id"), body.get("title"), body.get("artist"), body.get("album"))
             elif path == "/library/move":
                 result = self._move_song(body)
                 if result is None:
@@ -1251,23 +1265,19 @@ class MagpieHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"available": True, "scanning": LIBRARY.scanning,
                               "ibroadcast": CONNECTION.view()["account"],
                               "counts": LIBRARY.counts(), "songs": LIBRARY.songs(),
-                              "album_aliases": load_config()["album_aliases"],
                               "sync_counts": EDITOR.last_counts if EDITOR else {}})
 
     def _handle_library_sync(self):
-        """?track_numbers=1 also compares track numbers."""
         if not self._check_auth():
             self._send_json(401, {"error": "unauthorized"})
             return
         if EDITOR is None:
             self._send_json(503, user_error(magpie_library.UNAVAILABLE, "restart"))
             return
-        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-        include = (query.get("track_numbers") or ["0"])[0] == "1" or load_config()["show_track_numbers"]
         try:
             if LIBRARY.counts()["unpaired"]:
                 library_pair()
-            self._send_json(200, EDITOR.sync_view(include_track_numbers=include))
+            self._send_json(200, EDITOR.sync_view())
         except magpie_ibroadcast.IBroadcastError as exc:
             dlog(f"library: sync: {exc} ({exc.detail})")
             self._send_json(502, user_error(str(exc), exc.action))
@@ -1419,6 +1429,7 @@ class MagpieHandler(BaseHTTPRequestHandler):
             if not url:
                 self._send_json(400, {"error": "missing url"})
                 return
+            mark_stash_buttons_seen()
             self._send_json(200, JOBS.newest_for(url))
             return
         if parts[1:] == ["recent"]:

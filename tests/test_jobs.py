@@ -409,6 +409,32 @@ class JobQueueTests(ServerTestCase):
         status, body = server.call("POST", "/stash/preview", {"format": "mp3", "record": {"title": "Solo", "album": "AC"}})
         self.assertEqual(body["places"], ["audio/AC/AC_Solo.mp3"])
         self.assertEqual(server.call("POST", "/settings", {"name_rule": [{"text": "_"}]})[1]["name_rule"], rule)
+        # A track number is written into the file but never names it.
+        self.assertEqual(server.call("POST", "/settings", {"name_rule": [{"field": "track"}]})[1]["name_rule"], rule)
+
+    def test_video_size_reaches_yt_dlp(self):
+        server = self.start()
+        self.assertEqual(server.call("POST", "/settings", {"video_max_height": 1080})[1]["video_max_height"], 1080)
+        self.assertEqual(server.call("POST", "/settings", {"video_max_height": 999})[1]["video_max_height"], 1080)
+        _, job = self.create(server, "clip", "Clip", format="mp4")
+        self.assertTrue(server.stream("GET", f"/jobs/{job['id']}/events")[-1]["ok"])
+        args = self.argv_log()[-1]
+        self.assertEqual(args[args.index("-S") + 1], "res:1080")
+        self.stash(server, "song", "Song")
+        self.assertNotIn("-S", self.argv_log()[-1])           # the size limit is for video only
+
+    def test_delete_from_ibroadcast_is_on_until_turned_off(self):
+        server = self.start()
+        self.assertTrue(server.call("GET", "/settings")[1]["ibroadcast_delete"])
+        self.assertFalse(server.call("POST", "/settings", {"ibroadcast_delete": False})[1]["ibroadcast_delete"])
+        self.assertFalse(server.call("GET", "/settings")[1]["ibroadcast_delete"])
+
+    def test_stash_buttons_show_once_a_youtube_page_asks(self):
+        server = self.start()
+        self.assertFalse(server.call("GET", "/settings")[1]["stash_buttons"])
+        page = urllib.parse.quote("https://www.youtube.com/watch?v=seen", safe="")
+        self.assertEqual(server.call("GET", "/jobs?url=" + page)[0], 200)
+        self.assertTrue(server.call("GET", "/settings")[1]["stash_buttons"])
 
     def test_stash_into_a_folder_inside_a_library_folder(self):
         server = self.start()

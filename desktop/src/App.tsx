@@ -5,11 +5,11 @@ import {
 } from "react-aria-components";
 import {
   api, ApiError, call, inTauri, openInBrowser, pickFolder, plural, reveal, ServerStarting, SOMETHING_WRONG,
-  type Account, type Folder, type IBroadcastState, type Job, type Library, type Song, type SyncView,
+  type Account, type Details, type Folder, type IBroadcastState, type Job, type Library, type Song, type SyncView,
 } from "./api";
 import {
-  applySearch, buildEntries, buildItems, compareItems, DEFAULT_SORT, formatLength, ISSUES, issuesOf, nameParts,
-  sameToken, SORT_KEYS, suggestionsFor, tokenLabel, withAlbum,
+  applySearch, buildEntries, buildItems, compareItems, DEFAULT_SORT, formatLength, ISSUES, issuesOf,
+  sameToken, SORT_KEYS, suggestionsFor, tokenLabel,
   type Entry, type Item, type Sort, type Token, type TokenField,
 } from "./items";
 import SettingsDialog, { placeColor } from "./Settings";
@@ -31,10 +31,10 @@ declare global {
 type Act = { label: string; run: () => void; primary?: boolean };
 type Notice = { text: string; tone: "info" | "warn" | "error"; actions?: Act[] };
 type Confirm = { title: string; list?: string[]; button: string; run: () => Promise<void> | void };
-type Field = "name" | "artist" | "album";
+type Field = "title" | "artist" | "album";
 type Editing = { key: string; focus: Field; start?: string; typed?: boolean; error?: string };
-type Draft = { name: string; artist: string; folder: string };
-type Step = { field: "name" | "artist" | "folder"; id: number; value: string };
+type Draft = Details & { folder: string };
+type Step = { id: number } & ({ change: "details"; value: Details } | { change: "folder"; value: string });
 
 // Nothing reads the OLD_ keys; they are cleared at start so they don't linger.
 const STACKS_KEY = "magpie.library.stacks";
@@ -57,7 +57,7 @@ const NOTE = <svg className="i" viewBox="0 0 16 16" fill="currentColor"><path d=
 const PLAY = <svg className="i" viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 2.8v10.4a.6.6 0 0 0 .9.5l8.1-5.2a.6.6 0 0 0 0-1L5.4 2.3a.6.6 0 0 0-.9.5z" /></svg>;
 const SEARCH = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6"><circle cx="7" cy="7" r="4.6" /><path d="m10.5 10.5 3.6 3.6" strokeLinecap="round" /></svg>;
 const PLUS = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M8 3v10M3 8h10" /></svg>;
-const GEAR = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4"><circle cx="8" cy="8" r="2.2" /><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4" strokeLinecap="round" /></svg>;
+const GEAR = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"><path d="M6.12 3.47A4.9 4.9 0 0 1 6.90 3.23L7.08 1.46A6.6 6.6 0 0 1 8.92 1.46L9.10 3.23A4.9 4.9 0 0 1 9.88 3.47A4.9 4.9 0 0 1 10.60 3.84L11.97 2.73A6.6 6.6 0 0 1 13.27 4.03L12.16 5.40A4.9 4.9 0 0 1 12.53 6.12A4.9 4.9 0 0 1 12.77 6.90L14.54 7.08A6.6 6.6 0 0 1 14.54 8.92L12.77 9.10A4.9 4.9 0 0 1 12.53 9.88A4.9 4.9 0 0 1 12.16 10.60L13.27 11.97A6.6 6.6 0 0 1 11.97 13.27L10.60 12.16A4.9 4.9 0 0 1 9.88 12.53A4.9 4.9 0 0 1 9.10 12.77L8.92 14.54A6.6 6.6 0 0 1 7.08 14.54L6.90 12.77A4.9 4.9 0 0 1 6.12 12.53A4.9 4.9 0 0 1 5.40 12.16L4.03 13.27A6.6 6.6 0 0 1 2.73 11.97L3.84 10.60A4.9 4.9 0 0 1 3.47 9.88A4.9 4.9 0 0 1 3.23 9.10L1.46 8.92A6.6 6.6 0 0 1 1.46 7.08L3.23 6.90A4.9 4.9 0 0 1 3.47 6.12A4.9 4.9 0 0 1 3.84 5.40L2.73 4.03A6.6 6.6 0 0 1 4.03 2.73L5.40 3.84A4.9 4.9 0 0 1 6.12 3.47Z" /><circle cx="8" cy="8" r="2.1" /></svg>;
 const STACK = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"><path d="M8 2.2 14 5.2 8 8.2 2 5.2z" /><path d="M2 8.1 8 11.1 14 8.1M2 10.9 8 13.9 14 10.9" /></svg>;
 const FOLDER = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"><path d="M1.8 4.2c0-.6.5-1.1 1.1-1.1h3.2l1.5 1.6h5.5c.6 0 1.1.5 1.1 1.1v6.3c0 .6-.5 1.1-1.1 1.1H2.9c-.6 0-1.1-.5-1.1-1.1z" /></svg>;
 const PERSON = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4"><circle cx="8" cy="5.5" r="2.6" /><path d="M2.8 14c.6-2.8 2.8-4.4 5.2-4.4s4.6 1.6 5.2 4.4" strokeLinecap="round" /></svg>;
@@ -115,7 +115,6 @@ export default function App() {
 
   const starting = startingSince !== null;
   const account: Account = ib?.account ?? library?.ibroadcast ?? "not_connected";
-  const aliases = useMemo(() => library?.album_aliases ?? {}, [library]);
   const query = useDeferredValue(text);
 
   useEffect(() => { OLD_KEYS.forEach((key) => localStorage.removeItem(key)); }, []);
@@ -256,8 +255,8 @@ export default function App() {
 
   // ---- records ----
 
-  const items = useMemo(() => buildItems(songs, sync, jobs, folders, account, aliases, pending),
-    [songs, sync, jobs, folders, account, aliases, pending]);
+  const items = useMemo(() => buildItems(songs, sync, jobs, folders, account, pending),
+    [songs, sync, jobs, folders, account, pending]);
   const byKey = useMemo(() => new Map(items.map((i) => [i.key, i])), [items]);
 
   const counted = (values: string[]) => {
@@ -318,42 +317,35 @@ export default function App() {
     }
   }, [apply, fixFor]);
 
-  /** The name carries the album. */
+  /** The name rule makes the file name from the title, artist and album. */
   const saveRecord = useCallback(async (item: Item, draft: Draft) => {
     setEditing(null);
     const song = item.song;
     if (!song) return;
-    const name = draft.name.trim();
-    const artist = draft.artist.trim();
-    const wantName = !!name && name !== song.name;
-    const wantArtist = artist !== song.artist;
+    const details: Details = { title: draft.title.trim(), artist: draft.artist.trim(), album: draft.album.trim() };
+    const wantDetails = details.title !== song.title || details.artist !== song.artist || details.album !== song.album;
     const wantFolder = !!draft.folder && draft.folder !== item.dir;
-    if (!wantName && !wantArtist && !wantFolder) return;
+    if (!wantDetails && !wantFolder) return;
     const steps: Step[] = [];
     let after = song;
     busy([item.key], true);
     try {
-      if (wantName) {
-        const r = await api.rename(song.id, name);
-        steps.push({ field: "name", id: song.id, value: r.previous_name });
-        after = r.song;
-      }
-      if (wantArtist) {
-        const r = await api.setArtist(song.id, artist);
-        steps.push({ field: "artist", id: song.id, value: r.previous_artist });
+      if (wantDetails) {
+        const r = await api.edit(song.id, details);
+        steps.push({ change: "details", id: song.id, value: r.previous });
         after = r.song;
       }
       if (wantFolder) {
         const r = await api.move(song.id, draft.folder);
-        steps.push({ field: "folder", id: song.id, value: r.previous_folder });
+        steps.push({ change: "folder", id: song.id, value: r.previous_folder });
         after = r.song;
       }
       undo.current.push(steps);
-      reportSaved(song, after, wantName || wantArtist, [{ label: "Undo", run: () => undoRef.current() }]);
+      reportSaved(song, after, wantDetails, [{ label: "Undo", run: () => undoRef.current() }]);
     } catch (e) {
       if (steps.length) undo.current.push(steps);
-      if (e instanceof ApiError && e.action === "rename_again") {
-        setEditing({ key: item.key, focus: "name", start: name, error: e.message });
+      if (e instanceof ApiError && e.action === "edit_again") {
+        setEditing({ key: item.key, focus: "title", start: details.title, error: e.message });
       } else {
         fail(e, () => saveRecord(item, draft));
       }
@@ -370,8 +362,7 @@ export default function App() {
     busy(keys, true);
     try {
       for (const step of [...steps].reverse()) {
-        if (step.field === "name") await api.rename(step.id, step.value);
-        else if (step.field === "artist") await api.setArtist(step.id, step.value);
+        if (step.change === "details") await api.edit(step.id, step.value);
         else await api.move(step.id, step.value);
       }
       setNotice({ tone: "info", text: "Saved" });
@@ -392,7 +383,7 @@ export default function App() {
     try {
       for (const item of movable) {
         const r = await api.move(item.song!.id, folder);
-        steps.push({ field: "folder", id: item.song!.id, value: r.previous_folder });
+        steps.push({ change: "folder", id: item.song!.id, value: r.previous_folder });
       }
       undo.current.push(steps);
       setNotice({ tone: "info", text: "Moved", actions: [{ label: "Undo", run: () => undoRef.current() }] });
@@ -493,7 +484,6 @@ export default function App() {
   const act = useMemo<Actions>(() => ({
     download: (item) => apply("download", [item.key]),
     retry: (item) => { if (item.job) retryJob(item.job); },
-    fixTags: (item) => apply("fix_tags", [item.key]),
     locate: (path) => locateFolder(path),
     remove: (item) => askDelete([item.key]),
     ib: (item, action) => apply(action, [item.key]),
@@ -626,12 +616,12 @@ export default function App() {
       else if (e.key === "ArrowUp") { e.preventDefault(); step(-columns()); }
       else if (e.key === "Enter") {
         if (cursor && isStack(cursor)) { e.preventDefault(); toggleStack(cursor); }
-        else if (selectedKeys.length === 1) { e.preventDefault(); startEdit(selectedKeys[0], "name"); }
+        else if (selectedKeys.length === 1) { e.preventDefault(); startEdit(selectedKeys[0], "title"); }
       }
       else if (e.key === "Escape") { setSelected(new Set()); setCursor(null); }
       else if (e.key.length === 1 && e.key !== " " && selectedKeys.length === 1) {
         e.preventDefault();
-        startEdit(selectedKeys[0], "name", e.key);
+        startEdit(selectedKeys[0], "title", e.key);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -809,7 +799,7 @@ export default function App() {
   // ---- rendering ----
 
   const card = (item: Item) => editing?.key === item.key ? (
-    <RecordEditor key={`${item.key}-edit-${editing.error ?? ""}`} item={item} editing={editing} aliases={aliases}
+    <RecordEditor key={`${item.key}-edit-${editing.error ?? ""}`} item={item} editing={editing}
       albums={albums} artists={artists} account={account} act={act}
       onSave={saveRecord} onCancel={() => setEditing(null)} />
   ) : (
@@ -823,7 +813,7 @@ export default function App() {
       return (
         <div key={entry.key} className="band" style={{ "--c": entry.items[0].color } as React.CSSProperties}>
           <div className="band-head">
-            <span className="art small">{STACK}</span>
+            <span className="glyph small">{STACK}</span>
             <span className="band-name">{entry.label}</span>
             <span className="count">{plural(entry.items.length, entry.folder ? "video" : "song")}</span>
             <Button className="band-close" aria-label="Close" onPress={() => toggleStack(entry.key)}>{CHEVUP}</Button>
@@ -895,7 +885,7 @@ export default function App() {
         <SettingsDialog open section={settingsOpen} onClose={() => setSettingsOpen(null)} account={account}
           folders={folders} onFolders={(f) => { setFolders(f); setTimeout(loadLibrary, 1500); }}
           onConnect={connect} onDisconnected={(state) => { setIb(state); refresh(); }}
-          onSettings={() => loadSync()} onFail={fail} onNotice={(t) => setNotice({ text: t, tone: "info" })} />
+          onFail={fail} onNotice={(t) => setNotice({ text: t, tone: "info" })} />
       )}
 
       <ModalOverlay isOpen={connectOpen} onOpenChange={setConnectOpen} isDismissable className="overlay">
@@ -1116,7 +1106,6 @@ function SearchBar({ inputRef, text, onText, tokens, onTokens, sort, onSort, ite
 type Actions = {
   download: (item: Item) => void;
   retry: (item: Item) => void;
-  fixTags: (item: Item) => void;
   locate: (path: string) => void;
   remove: (item: Item) => void;
   ib: (item: Item, action: string) => void;
@@ -1157,9 +1146,9 @@ const RecordCard = memo(function RecordCard({ item, selected, cursor, vanishing,
       <div className="body">
         {wave && item.mac.k === "folder" && <Waveform data={wave} />}
         <div className="top">
-          <span className="art">{item.kind === "video" ? PLAY : NOTE}</span>
+          <span className="glyph">{item.kind === "video" ? PLAY : NOTE}</span>
           <div className="lines">
-            <span className="v title" data-field="name">{breakAfter(item.name, "_")}</span>
+            <span className="v title" data-field="title">{breakAfter(item.name, "_")}</span>
             {item.kind === "audio" && <>
               <span className="v sub" data-field="artist">{item.artist || <span className="dim-text">—</span>}</span>
               <span className="v sub" data-field="album">{item.album || <span className="dim-text">—</span>}</span>
@@ -1201,7 +1190,7 @@ function StackCard({ entry, cursor, act }: { entry: Extract<Entry, { type: "stac
       <div className="layer" /><div className="layer l1" />
       <div className={`rec stack${cursor ? " cursor" : ""}`}>
         <div className="top">
-          <span className="art">{STACK}</span>
+          <span className="glyph">{STACK}</span>
           <div className="lines">
             <span className="v title">{breakAfter(entry.label, "_")}</span>
             <span className="count">{plural(list.length, entry.folder ? "video" : "song")}</span>
@@ -1221,23 +1210,22 @@ function StackCard({ entry, cursor, act }: { entry: Extract<Entry, { type: "stac
   );
 }
 
-/** The album is the part of the name before the first underscore, so
- * changing one changes the other. */
-function RecordEditor({ item, editing, aliases, albums, artists, account, act, onSave, onCancel }: {
-  item: Item; editing: Editing; aliases: Record<string, string>; albums: { name: string; count: number }[];
+/** Title, artist and album are written into the file, and the name rule
+ * renames it from them. A video has a title only. */
+function RecordEditor({ item, editing, albums, artists, account, act, onSave, onCancel }: {
+  item: Item; editing: Editing; albums: { name: string; count: number }[];
   artists: { name: string; count: number }[]; account: Account; act: Actions;
   onSave: (item: Item, draft: Draft) => void; onCancel: () => void;
 }) {
   const song = item.song!;
-  const startName = editing.start ?? item.name;
-  const [name, setName] = useState(startName);
-  const [album, setAlbum] = useState(() => nameParts(startName, aliases, song.album).album);
-  const [artist, setArtist] = useState(item.artist);
+  const [title, setTitle] = useState(editing.start ?? song.title);
+  const [album, setAlbum] = useState(song.album);
+  const [artist, setArtist] = useState(song.artist);
   const [folder, setFolder] = useState(item.dir);
   const ref = useRef<HTMLDivElement>(null);
   const done = useRef(false);
-  const draft = useRef<Draft>({ name, artist, folder });
-  draft.current = { name, artist, folder };
+  const draft = useRef<Draft>({ title, artist, album, folder });
+  draft.current = { title, artist, album, folder };
 
   const finish = useCallback((save: boolean) => {
     if (done.current) return;
@@ -1261,7 +1249,7 @@ function RecordEditor({ item, editing, aliases, albums, artists, account, act, o
   };
   const place = (e: React.FocusEvent<HTMLInputElement>) => {
     const input = e.currentTarget;
-    if (editing.typed && editing.focus === "name") input.setSelectionRange(input.value.length, input.value.length);
+    if (editing.typed && editing.focus === "title") input.setSelectionRange(input.value.length, input.value.length);
     else input.select();
   };
   const pick = async () => {
@@ -1273,21 +1261,21 @@ function RecordEditor({ item, editing, aliases, albums, artists, account, act, o
     <div ref={ref} className="rec editing" data-key={item.key} role="listitem" onKeyDown={onKey}
       style={{ "--c": recordColor(item) } as React.CSSProperties}>
       <div className="form">
-        <span className="art">{item.kind === "video" ? PLAY : NOTE}</span>
+        <span className="glyph">{item.kind === "video" ? PLAY : NOTE}</span>
         <div className="name-field">
-          <input className="field title-f" aria-label="Name" value={name} autoFocus={editing.focus === "name"} onFocus={place}
+          <input className="field title-f" aria-label="Title" value={title} autoFocus={editing.focus === "title"} onFocus={place}
             spellCheck={false}
-            onChange={(e) => { const v = e.currentTarget.value; setName(v); if (item.kind === "audio") setAlbum(nameParts(v, aliases, song.album).album); }}
+            onChange={(e) => setTitle(e.currentTarget.value)}
             onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); finish(true); } }} />
           {editing.error && <span className="edit-error">{editing.error}</span>}
         </div>
         {item.kind === "audio" && <>
           <label>Artist</label>
-          <FieldCombo label="Artist" value={artist} start={item.artist} options={artists} autoFocus={editing.focus === "artist"}
+          <FieldCombo label="Artist" value={artist} start={song.artist} options={artists} autoFocus={editing.focus === "artist"}
             onChange={setArtist} onEnter={() => finish(true)} onFocus={place} />
           <label>Album</label>
-          <FieldCombo label="Album" value={album} start={item.album} options={albums} autoFocus={editing.focus === "album"}
-            onChange={(v) => { setAlbum(v); setName((n) => withAlbum(n, v, aliases)); }} onEnter={() => finish(true)} onFocus={place} />
+          <FieldCombo label="Album" value={album} start={song.album} options={albums} autoFocus={editing.focus === "album"}
+            onChange={setAlbum} onEnter={() => finish(true)} onFocus={place} />
         </>}
         <label>Folder</label>
         <Button className="field picker" onPress={pick}>
@@ -1368,22 +1356,6 @@ function MacStatus({ item, act }: { item: Item; act: Actions }) {
       </CellPopover>
     );
   }
-  if (m.k === "mismatch") {
-    return (
-      <CellPopover triggerClass="warn" trigger={<><span className="ic warn">!</span>Mismatch</>}>
-        {(close) => (
-          <>
-            <h4><span className="ic warn">!</span>{item.name}</h4>
-            <div className="cmp">
-              <span className="k">Name</span><span>{m.entry.local.title} · {m.entry.local.album || "—"}</span>
-              <span className="k">Details</span><span>{m.entry.tags.title} · {m.entry.tags.album || "—"}</span>
-            </div>
-            <div className="btns"><Button className="btn primary" onPress={() => { close(); act.fixTags(item); }}>Use Name</Button></div>
-          </>
-        )}
-      </CellPopover>
-    );
-  }
   if (m.k === "failed") {
     return (
       <CellPopover triggerClass="crit" trigger={<><span className="ic crit">✕</span>Failed</>}>
@@ -1442,7 +1414,6 @@ function IbStatus({ item, account, act }: { item: Item; account: Account; act: A
   if (c.k === "backup") return <Button className="cell act" onPress={() => act.ib(item, "upload")}>{FAV}Back Up</Button>;
   if (c.k === "mismatch") {
     const e = c.entry;
-    const numbers = c.group === "track_numbers";
     return (
       <CellPopover triggerClass="warn" trigger={<>{FAV}<span className="ic warn">!</span>Mismatch</>}>
         {(close) => (
@@ -1450,13 +1421,13 @@ function IbStatus({ item, account, act }: { item: Item; account: Account; act: A
             <h4><span className="ic warn">!</span>{item.name}</h4>
             <div className="cmp">
               <span className="k">This Mac</span>
-              <span>{numbers ? `Track ${e.local_track ?? 0}` : `${e.local.title} · ${e.local.album || "—"}`}</span>
+              <span>{e.local.title} · {e.local.album || "—"}</span>
               <span className="k">{FAV}iBroadcast</span>
-              <span>{numbers ? `Track ${e.remote_track ?? 0}` : `${e.remote.title} · ${e.remote.album || "—"}`}</span>
+              <span>{e.remote.title} · {e.remote.album || "—"}</span>
             </div>
             <div className="btns">
-              <Button className="btn primary" onPress={() => { close(); act.ib(item, numbers ? "send_track_numbers" : "send"); }}>Use This Mac's</Button>
-              {!numbers && <Button className="btn" onPress={() => { close(); act.ib(item, "use_ibroadcast_name"); }}>Use iBroadcast's</Button>}
+              <Button className="btn primary" onPress={() => { close(); act.ib(item, "send"); }}>Use This Mac's</Button>
+              <Button className="btn" onPress={() => { close(); act.ib(item, "use_ibroadcast"); }}>Use iBroadcast's</Button>
             </div>
           </>
         )}
