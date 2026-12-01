@@ -19,9 +19,20 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 import magpie_library  # noqa: E402
+import magpie_tools  # noqa: E402
 from test_jobs import ServerTestCase  # noqa: E402
 
 FIXTURE = HERE / "fixtures" / "silence.mp3"
+
+# CI sets this where it installed requirements.txt, so these tests can't pass
+# there by skipping.
+if os.environ.get("MAGPIE_TEST_REQUIRE_LIBRARY") and not magpie_library.AVAILABLE:
+    raise RuntimeError(f"MAGPIE_TEST_REQUIRE_LIBRARY is set, but {magpie_library.MISSING_REASON}")
+
+# MAGPIE_TEST_BIN names a folder of Magpie's bundled tools (CI's tools job);
+# then the waveform test runs on its ffmpeg and must not skip.
+TEST_BIN = os.environ.get("MAGPIE_TEST_BIN")
+FFMPEG = str(magpie_tools.tool_paths(TEST_BIN)["ffmpeg"]) if TEST_BIN else shutil.which("ffmpeg")
 
 
 def md5(path):
@@ -194,9 +205,9 @@ class PeaksTests(unittest.TestCase):
     def test_fewer_samples_than_bars(self):
         self.assertEqual(len(magpie_library.peaks([5, -10], 6)), 6)
 
-    @unittest.skipUnless(shutil.which("ffmpeg"), "needs an ffmpeg on PATH")
+    @unittest.skipUnless(FFMPEG, "needs an ffmpeg on PATH, or MAGPIE_TEST_BIN")
     def test_real_file_reads_into_the_bar_count(self):
-        bars = magpie_library.read_waveform(FIXTURE, shutil.which("ffmpeg"))
+        bars = magpie_library.read_waveform(FIXTURE, FFMPEG)
         self.assertEqual(len(bars), magpie_library.WAVE_BARS)
         self.assertTrue(all(0 <= b <= 100 for b in bars))
 
