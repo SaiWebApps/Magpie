@@ -2221,7 +2221,17 @@ def write_token():
         sys.stderr.write(f"warning: could not write {TOKEN_PATH}: {exc}\n")
 
 
+def trust_certificates():
+    """The server inside Magpie.app has no list of certificate authorities of
+    its own, so every HTTPS request from it fails; it uses certifi's, which
+    `make app` bundles."""
+    if getattr(sys, "frozen", False):
+        import certifi
+        os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+
+
 def main():
+    trust_certificates()
     DIRS.ensure()
     dlog(f"=== magpie_server.py {VERSION} starting ===")
     dlog(f"PATH={os.environ.get('PATH', '<unset>')}")

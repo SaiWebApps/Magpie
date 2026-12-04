@@ -4,5 +4,7 @@
 beets==2.14.1
 watchdog==7.1.1
 Send2Trash==2.2.0
+# The certificate authorities the server inside Magpie.app trusts for HTTPS: it has no others.
+certifi==2026.7.22
 # make test drives the app window and the browser through macOS Accessibility.
 pyobjc-framework-ApplicationServices==13.1; sys_platform == "darwin"

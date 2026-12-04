@@ -41,7 +41,7 @@ app: deps ## Build Magpie.app with the server bundled inside it
 	@"$(VENV_PY)" -m pip install --quiet --disable-pip-version-check pyinstaller
 	@cd "$(CURDIR)" && "$(VENV)/bin/pyinstaller" --noconfirm --log-level WARN --onedir --name magpie-server \
 		--distpath build/server --workpath build/pyinstaller --specpath build \
-		--add-data "$(CURDIR)/magpie.user.js:." --add-data "$(CURDIR)/stash_form.js:." --collect-all beets --collect-all mediafile --collect-all confuse \
+		--add-data "$(CURDIR)/magpie.user.js:." --add-data "$(CURDIR)/stash_form.js:." --collect-all beets --collect-all mediafile --collect-all confuse --collect-data certifi \
 		--hidden-import watchdog.observers.fsevents --hidden-import send2trash.mac magpie_server.py
 	@cd "$(CURDIR)/desktop" && npm install --no-audit --no-fund --silent && npx tauri build --bundles app
 	@mkdir -p "$(dir $(APP_STAMP))" && touch "$(APP_STAMP)"
@@ -102,18 +102,18 @@ logs: ## Tail the server log
 $(APP_STAMP): $(APP_SOURCES)
 	@$(MAKE) --no-print-directory app
 
-# The click tests' own Mac (tests/click_test_mac.py): Tart, the macOS image and
-# the test packages, set up once, so the app window and YouTube tests never use
-# this screen. They test the Magpie.app built from this checkout.
+# The functional test's clean Mac (tests/click_test_mac.py): Tart and the macOS
+# image, downloaded once. The test boots a fresh copy and installs the
+# Magpie.app built from this checkout.
 test-mac: deps $(APP_STAMP)
 	@test -d "$(APP_BUILT)" || $(MAKE) --no-print-directory app
 	@"$(VENV_PY)" "$(CURDIR)/tests/click_test_mac.py"
 
-test: check deps test-mac ## Run every test: the server, the app window, the YouTube buttons, the app's code and its type check
+test: check deps test-mac ## Run every test: the server, Magpie on a clean Mac, the app's code and its type check
 	@cd "$(CURDIR)/desktop" && npm install --no-audit --no-fund --silent
 	@"$(VENV_PY)" "$(CURDIR)/tests/run.py"
 
-test-one: check deps test-mac ## Run one test, a class or a file of tests: make test-one TEST=test_app.AppTests.test_01_window
+test-one: check deps test-mac ## Run one test, a class or a file of tests: make test-one TEST=test_functional
 	@test -n "$(TEST)" || { echo "  Name the test: make test-one TEST=<module>[.<Class>[.<test>]]"; exit 1; }
 	@"$(VENV_PY)" "$(CURDIR)/tests/run.py" "$(TEST)"
 
