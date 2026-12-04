@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Magpie
 // @namespace    com.magpie.stash
-// @version      2.12.0
+// @version      2.12.1
 // @description  One-click YouTube audio/video stash via local server
 // @match        https://www.youtube.com/*
 // @match        https://youtube.com/*

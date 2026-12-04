@@ -32,6 +32,7 @@ export type Song = {
   ib_state: IbState;
   ib_message: string;
   ib_action: string;
+  source_url: string;
 };
 
 export type Account = "connected" | "needs_permission" | "not_connected";
@@ -70,6 +71,34 @@ export type Job = {
 };
 export type GroupKey = "renamed_in_ibroadcast" | "changed_on_mac" | "not_in_ibroadcast" | "only_in_ibroadcast" | "missing";
 
+export type Outcome = { ok?: boolean; deleted?: boolean; started?: boolean; error?: string; action?: string; song?: Song };
+
+/** One line of the activity list. keys are the records it touches (s<song
+ * id>, t<track id>, j<job id>); undo is "" when it can't be undone, else
+ * ready, queued, running, done or failed. */
+export type Activity = {
+  id: string;
+  kind: "download" | "edit" | "move" | "delete" | "sync";
+  sync_action: string;
+  names: string[];
+  keys: string[];
+  total: number;
+  done: number;
+  state: "queued" | "running" | "done" | "failed";
+  error: string;
+  action: string;
+  results: Record<string, Outcome>;
+  undo: "" | "ready" | "queued" | "running" | "done" | "failed";
+  job?: Job;
+  created_at: number;
+};
+
+export type Queued =
+  | { kind: "edit"; id: number; title?: string; artist?: string; album?: string; folder?: string }
+  | { kind: "move"; ids: number[]; folder: string }
+  | { kind: "delete"; ids: number[]; tracks: number[]; track_names?: Record<string, string> }
+  | { kind: "sync"; action: string; ids: number[]; track_names?: Record<string, string> };
+
 export type SyncView = {
   counts: Record<string, number>;
   groups: {
@@ -91,10 +120,13 @@ export type IBroadcastState = {
 
 export type RulePart = { field: "title" | "artist" | "album" } | { text: string };
 
+export type DeleteWhen = "now" | "trash" | "later";
+
 /** stash_buttons is read-only: whether a YouTube page's Stash button has talked to Magpie. */
 export type Settings = {
   ibroadcast_upload: boolean;
   ibroadcast_delete: boolean;
+  ibroadcast_delete_when: DeleteWhen;
   name_rule: RulePart[];
   album_folders: boolean;
   stash_format: "mp3" | "mp4";
@@ -155,9 +187,12 @@ export async function call<T>(method: string, path: string, body?: unknown, retr
   return data as T;
 }
 
-type Results = { results: Record<string, { ok?: boolean; deleted?: boolean; started?: boolean; error?: string; action?: string }> };
-
 export const api = {
+  activity: () => call<{ entries: Activity[] }>("GET", "/activity"),
+  /** With wait, the answer comes once the entry has finished (or after a minute). */
+  queue: (work: Queued, wait = false) => call<Activity>("POST", "/activity", { ...work, wait }),
+  undo: (id?: string, wait = false) => call<Activity>("POST", "/activity/undo", { ...(id ? { id } : {}), wait }),
+  retry: (id: string) => call<Activity>("POST", "/activity/retry", { id }),
   folders: () => call<{ folders: Folder[] }>("GET", "/folders"),
   addFolder: (path: string) => call<{ folders: Folder[] }>("POST", "/folders", { path }),
   removeFolder: (path: string) => call<{ folders: Folder[] }>("POST", "/folders/remove", { path }),
@@ -169,13 +204,7 @@ export const api = {
   stash: (job: { url: string; format: "mp3" | "mp4"; playlist: boolean; folder?: string | null;
     record?: StashRecord; entries?: StashEntry[] }) =>
     call<Job>("POST", "/jobs", job),
-  edit: (id: number, details: Details) =>
-    call<{ song: Song; previous: Details }>("POST", "/library/edit", { id, ...details }),
-  move: (id: number, folder: string) =>
-    call<{ song: Song; previous_folder: string }>("POST", "/library/move", { id, folder }),
   waveforms: () => call<{ waveforms: Record<string, string>; pending: number }>("GET", "/library/waveforms"),
-  remove: (ids: number[]) => call<Results>("POST", "/library/delete", { ids }),
-  apply: (action: string, ids: number[]) => call<Results>("POST", "/library/sync/apply", { action, ids }),
   ibroadcast: () => call<IBroadcastState>("GET", "/ibroadcast"),
   connect: () => call<IBroadcastState>("POST", "/ibroadcast/connect", {}),
   disconnect: () => call<IBroadcastState>("POST", "/ibroadcast/disconnect", {}),

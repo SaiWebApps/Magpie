@@ -1,6 +1,9 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import App from "./App";
+import SettingsWindow from "./Settings";
+import { inTauri } from "./api";
 import "./styles.css";
 
 /** A rendering error shows what failed and a way back, never a blank window. */
@@ -18,8 +21,13 @@ class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { err
   }
 }
 
+// The Settings window loads the same page; its label says which window this is.
+const label = inTauri ? getCurrentWindow().label : location.hash.slice(1);
+const settings = label === "settings";
+if (settings) document.documentElement.classList.add("settings-page");
+
 createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <ErrorBoundary><App /></ErrorBoundary>
+    <ErrorBoundary>{settings ? <SettingsWindow /> : <App />}</ErrorBoundary>
   </React.StrictMode>,
 );

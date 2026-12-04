@@ -226,6 +226,32 @@ class JobStore:
                 paths.append(path)
         return paths
 
+    def saved_links(self):
+        """{file path: the link it was downloaded from} for every finished
+        stash; a playlist's files from its plan, each with its own video."""
+        with self._cond:
+            rows = self._db.execute(
+                "SELECT * FROM jobs WHERE state = ? ORDER BY created_at", (DONE,)).fetchall()
+        links = {}
+        for row in rows:
+            path = json.loads(row["message"]).get("path")
+            plan = json.loads(row["record"]) if row["record"] else None
+            if row["playlist"] and plan and plan.get("entries"):
+                for entry, file in zip(plan["entries"], plan.get("files") or []):
+                    if file.get("name"):
+                        links[str(Path(plan["dest"]) / f"{file['name']}.{row['format']}")] = entry.get("url") or ""
+            elif isinstance(path, str) and path:
+                links[path] = row["url"]
+        return links
+
+    def since(self, seconds):
+        """Every job started in the last seconds, newest first."""
+        cutoff = time.time() - seconds
+        with self._cond:
+            rows = self._db.execute("SELECT * FROM jobs WHERE created_at >= ? ORDER BY created_at DESC",
+                                    (cutoff,)).fetchall()
+        return [self._public(row) for row in rows]
+
     def requeue_unfinished(self):
         first = {"type": "progress", "phase": "queued"}
         with self._cond:

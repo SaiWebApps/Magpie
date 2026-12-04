@@ -1,15 +1,11 @@
 #!/usr/bin/env python3
-"""The download queue, the iBroadcast confirmation, and the yt-dlp command.
+"""The download queue, the iBroadcast backup, and real downloads.
 
-Each test starts the real server (tests/serve_fake.py) on a spare port with
+Each test starts the real server (tests/isolated_server.py) on a spare port with
 all state in a temporary MAGPIE_HOME, and talks to it with http.client, which
-connects directly rather than through any proxy.
-
-  python3 -m unittest discover -s tests -v
-
-MAGPIE_TEST_REAL=1 also runs one real YouTube download through the queue with
-the bundled tools only (MAGPIE_TEST_BIN: their folder) and a PATH holding
-nothing but the system directories. iBroadcast is off for it.
+connects directly rather than through any proxy. Every stash downloads from
+YouTube with the app's bundled tools, and a backup goes to the iBroadcast
+account the app is connected to; each test deletes the tracks it sent.
 """
 
 import hashlib
@@ -28,11 +24,90 @@ import urllib.parse
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SERVE = HERE / "serve_fake.py"
+SERVE = HERE / "isolated_server.py"
 sys.path.insert(0, str(HERE.parent))
 
 import magpie_ibroadcast  # noqa: E402
+import magpie_paths  # noqa: E402
 import magpie_server  # noqa: E402
+import magpie_tools  # noqa: E402
+
+# Real YouTube links, chosen for being short and long-lived.
+ZOO = "https://www.youtube.com/watch?v=jNQXAC9IVRw"             # "Me at the zoo", 19 s
+ZOO_TITLE = "Me at the zoo"
+BUNNY = "https://www.youtube.com/watch?v=aqz-KE-bpKQ"           # Big Buck Bunny, 10 min
+SONG = "https://www.youtube.com/watch?v=3BFTio5296w"            # a YouTube Music track, with artist and album
+GONE = "https://www.youtube.com/watch?v=xxxxxxxxxxx"            # no such video
+PLAYLIST = "https://www.youtube.com/playlist?list=PLKT_OGlqzvdA"  # "Me at the zoo", 7 short videos
+TINY_PLAYLIST = "https://www.youtube.com/playlist?list=UU4QobU6STFB0P71PMvOGN5A"  # jawed's uploads: one video
+
+# The app runs without the proxy a shell may route through, and so do these
+# tests and their servers.
+for _name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy",
+              "NO_PROXY", "no_proxy"):
+    os.environ.pop(_name, None)
+
+APP_DIRS = magpie_paths.Dirs(env={k: v for k, v in os.environ.items() if k != "MAGPIE_HOME"})
+# The app's own bundled tools, which make test installs before it runs.
+TOOLS = magpie_tools.tool_paths(APP_DIRS.bin)
+
+# Every track a test sends to iBroadcast carries this in its title, so a test
+# only ever finds, and deletes, its own; tests running side by side each have
+# their own.
+RUN = f"MagpieTest_{time.strftime('%m%d_%H%M%S')}_{os.getpid()}"
+LOGIN_FRESH_FOR = 45 * 60
+_login = {}
+
+
+def ib_token():
+    """The app's iBroadcast login with at least LOGIN_FRESH_FOR seconds left,
+    so that no test server's copy ever needs renewing. When it has less, it is
+    renewed here once, as the app renews it, into the app's own file. Tests
+    running side by side (MAGPIE_TEST_LOGIN_READY, set by tests/run.py once it
+    has renewed it) only read it: renewing it in two places at once leaves only
+    one of the two logins working."""
+    if not _login:
+        saved = magpie_ibroadcast.TOKEN_PATH
+        magpie_ibroadcast.TOKEN_PATH = APP_DIRS.ibroadcast_token
+        try:
+            token = magpie_ibroadcast.load_token()
+            if token is None:
+                raise AssertionError("Magpie isn't connected to iBroadcast. Connect it in Magpie's Settings › iBroadcast.")
+            if not os.environ.get("MAGPIE_TEST_LOGIN_READY") and token.get("expires_at", 0) - time.time() < LOGIN_FRESH_FOR:
+                token = magpie_ibroadcast.refresh_token(token)
+                magpie_ibroadcast.save_token(token)
+        finally:
+            magpie_ibroadcast.TOKEN_PATH = saved
+        _login.update(token)
+    return dict(_login)
+
+
+def ib_tracks(title, trashed=False):
+    """The ids of the iBroadcast tracks titled exactly title."""
+    tracks = magpie_ibroadcast.decode_table(magpie_ibroadcast.fetch_library(ib_token()).get("tracks"))
+    return sorted(tid for tid, row in tracks.items()
+                  if (row.get("title") or "").strip() == title and (trashed or not row.get("trashed")))
+
+
+def ib_listed(title):
+    """ib_tracks, printed as proof that iBroadcast holds them."""
+    ids = ib_tracks(title)
+    print(f"\n  iBroadcast: {title} is track {', '.join(map(str, ids)) or 'none'}", end="")
+    return ids
+
+
+def ib_delete(title, wait=0):
+    """Delete every track titled exactly title, trashed or not, waiting up to
+    wait seconds for one to appear."""
+    deadline = time.time() + wait
+    while True:
+        ids = ib_tracks(title, trashed=True)
+        if ids:
+            magpie_ibroadcast.delete_tracks(ids, ib_token())
+            print(f"\n  iBroadcast: deleted {title} (track {', '.join(map(str, ids))})", end="")
+        if ids or time.time() >= deadline:
+            return
+        time.sleep(5)
 
 
 def free_port():
@@ -46,15 +121,36 @@ def shown(path):
     return magpie_server.folder_label(Path(path))
 
 
+def video_id(url):
+    return urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["v"][0]
+
+
+def probe(path):
+    done = subprocess.run([str(TOOLS["ffprobe"]), "-v", "error", "-show_entries",
+                           "format=duration:format_tags:stream=codec_type,codec_name,height", "-of", "json", str(path)],
+                          capture_output=True, text=True, check=True)
+    return json.loads(done.stdout)
+
+
+def length(path):
+    """Seconds of media in the file, as ffprobe reads it; prints it as proof of a real download."""
+    seconds = float(probe(path)["format"]["duration"])
+    print(f"\n  real file: {Path(path).name} ({seconds:.1f} s, {Path(path).stat().st_size} bytes)", end="")
+    return seconds
+
+
+def md5(path):
+    return hashlib.md5(Path(path).read_bytes()).hexdigest()
+
+
 class Server:
     """One isolated server process. Several can share a temp dir in turn,
     which is how the restart test hands a job database to a second run.
 
-    backup turns iBroadcast backup on in the config; it defaults to on exactly
-    when upload_log gives the server a stand-in iBroadcast to talk to."""
+    ibroadcast gives the server a copy of the app's iBroadcast login and turns
+    backup on; backup alone sets backup either way, with no login."""
 
-    def __init__(self, tmp, delay="0.05", upload_log=None, real=False,
-                 backup=None, env=None):
+    def __init__(self, tmp, ibroadcast=False, backup=None, env=None):
         self.tmp = Path(tmp)
         self.port = free_port()
         config = self.tmp / "config.json"
@@ -62,20 +158,15 @@ class Server:
             config.write_text(json.dumps({
                 "audio_dir": str(self.tmp / "audio"),
                 "video_dir": str(self.tmp / "video"),
-                "ibroadcast_upload": bool(upload_log) if backup is None else backup,
+                "ibroadcast_upload": ibroadcast if backup is None else backup,
             }))
-        full_env = dict(os.environ,
-                        MAGPIE_HOME=str(self.tmp),
-                        MAGPIE_TEST_PORT=str(self.port),
-                        MAGPIE_FAKE_ARGV_LOG=str(self.tmp / "argv.jsonl"),
-                        MAGPIE_FAKE_DELAY=delay)
-        for key in ("MAGPIE_FAKE_UPLOAD_LOG", "MAGPIE_TEST_REAL", "MAGPIE_FAKE_DROP",
-                    "MAGPIE_FAKE_PROCESSING", "MAGPIE_FAKE_CONFIRM_TIMEOUT", "BEETSDIR"):
+        if ibroadcast:
+            login = self.tmp / "ibroadcast-token.json"
+            login.write_text(json.dumps(ib_token()))
+            login.chmod(0o600)
+        full_env = dict(os.environ, MAGPIE_HOME=str(self.tmp), MAGPIE_TEST_PORT=str(self.port))
+        for key in ("MAGPIE_TEST_CONFIRM_TIMEOUT", "BEETSDIR"):
             full_env.pop(key, None)
-        if upload_log:
-            full_env["MAGPIE_FAKE_UPLOAD_LOG"] = str(upload_log)
-        if real:
-            full_env["MAGPIE_TEST_REAL"] = "1"
         full_env.update(env or {})
         self.proc = subprocess.Popen([sys.executable, str(SERVE)], env=full_env,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -97,7 +188,7 @@ class Server:
     def log_path(self):
         return self.tmp / "logs" / "magpie.log"
 
-    def connect(self, timeout=30):
+    def connect(self, timeout=120):
         return http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
 
     def call(self, method, path, body=None, auth=True):
@@ -116,7 +207,7 @@ class Server:
         return resp.status, (json.loads(raw) if raw else None)
 
     def open_stream(self, method, path, body=None):
-        conn = self.connect(timeout=60)
+        conn = self.connect(timeout=1200)
         headers = {"Authorization": "Bearer " + self.token}
         data = None
         if body is not None:
@@ -138,7 +229,7 @@ class Server:
         conn.close()
         return messages
 
-    def wait_for(self, job_id, predicate, seconds=60):
+    def wait_for(self, job_id, predicate, seconds=900):
         deadline = time.time() + seconds
         job = None
         while time.time() < deadline:
@@ -159,6 +250,10 @@ def phases(messages):
     return [m.get("phase", m["type"]) for m in messages]
 
 
+def finished(job):
+    return job["state"] in ("done", "failed")
+
+
 class ServerTestCase(unittest.TestCase):
 
     def setUp(self):
@@ -166,36 +261,42 @@ class ServerTestCase(unittest.TestCase):
         self.servers = []
 
     def tearDown(self):
+        if not self._outcome.success:
+            for server in self.servers:
+                if server.log_path.is_file():
+                    lines = server.log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    print(f"\n  ---- the end of {server.log_path} ----\n  " + "\n  ".join(lines[-40:]))
         for server in self.servers:
             server.kill()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def start(self, **kwargs):
-        server = Server(self.tmp, **kwargs)
+    def start(self, tmp=None, **kwargs):
+        server = Server(tmp or self.tmp, **kwargs)
         self.servers.append(server)
         return server
 
-    def create(self, server, v, name, **extra):
-        body = {"url": f"https://www.youtube.com/watch?v={v}", "name": name, "format": "mp3"}
+    def sends(self, title, wait=0):
+        """title is a track this test sends to iBroadcast: deleted when the test ends."""
+        self.addCleanup(ib_delete, title, wait)
+        return title
+
+    def create(self, server, url, name, **extra):
+        body = {"url": url, "name": name, "format": "mp3"}
         body.update(extra)
         return server.call("POST", "/jobs", body)
 
-    def stash(self, server, v, name):
-        _, job = self.create(server, v, name)
+    def stash(self, server, url, name):
+        _, job = self.create(server, url, name)
         return server.stream("GET", f"/jobs/{job['id']}/events")
 
     def files(self, name):
         audio = self.tmp / "audio"
         return sorted(p.name for p in audio.iterdir() if p.stem == name) if audio.exists() else []
 
-    def fake_md5(self, name):
-        """MD5 of what the stand-in yt-dlp writes for this stash name."""
-        out = str(self.tmp / "audio" / f"{name}.mp3")
-        return hashlib.md5(f"fake audio for {out}".encode("utf-8")).hexdigest()
-
-    def argv_log(self):
-        with open(self.tmp / "argv.jsonl", encoding="utf-8") as f:
-            return [json.loads(line) for line in f]
+    def details(self, server, url):
+        status, body = server.call("POST", "/link/details", {"url": url})
+        self.assertEqual(status, 200)
+        return body
 
 
 class JobQueueTests(ServerTestCase):
@@ -214,11 +315,9 @@ class JobQueueTests(ServerTestCase):
         self.assertEqual(resp.getheader("Server").split(" ")[0], "Magpie/2.0-http")
 
     def test_create_job_answers_at_once_and_saves_it(self):
-        # The stand-in download takes over 3 s at this delay; the answer must
-        # arrive well before it finishes, on a slow runner too.
-        server = self.start(delay="0.3")
+        server = self.start()
         started = time.time()
-        status, job = self.create(server, "abc", "Quick")
+        status, job = self.create(server, ZOO, "Quick")
         elapsed = time.time() - started
         self.assertEqual(status, 202)
         self.assertLess(elapsed, 2.0, f"POST /jobs took {elapsed:.3f}s")
@@ -226,11 +325,12 @@ class JobQueueTests(ServerTestCase):
         db = sqlite3.connect(str(self.tmp / "jobs.sqlite3"))
         row = db.execute("SELECT name, format, key FROM jobs WHERE id = ?", (job["id"],)).fetchone()
         db.close()
-        self.assertEqual(row, ("Quick", "mp3", "video:abc"))
+        self.assertEqual(row, ("Quick", "mp3", "video:" + video_id(ZOO)))
 
     def test_events_deliver_every_stage_in_order(self):
-        server = self.start(upload_log=self.tmp / "uploads.txt")
-        messages = self.stash(server, "stages", "Stages")
+        server = self.start(ibroadcast=True)
+        name = self.sends(f"{RUN}_Stages")
+        messages = self.stash(server, ZOO, name)
         seen = phases(messages)
         order = [p for p in seen if p in ("starting", "downloading", "extracting",
                                           "backing_up", "confirming", "done")]
@@ -239,130 +339,125 @@ class JobQueueTests(ServerTestCase):
                                      "backing_up", "confirming", "done"])
         percents = [m["percent"] for m in messages if m.get("phase") == "downloading"]
         self.assertEqual(percents, sorted(percents))
-        self.assertEqual(percents[-1], 90.0)
+        self.assertTrue(all(0 <= p <= 100 for p in percents), percents)
         done = messages[-1]
-        self.assertTrue(done["ok"])
+        self.assertTrue(done["ok"], done)
         self.assertNotIn("backup_status", done)
         self.assertEqual(done["message"], f"Saved to {shown(self.tmp / 'audio')} · backed up to iBroadcast")
-        self.assertEqual(done["path"], str(self.tmp / "audio" / "Stages.mp3"))
-        self.assertEqual(self.files("Stages"), ["Stages.mp3"])
+        self.assertEqual(done["path"], str(self.tmp / "audio" / f"{name}.mp3"))
+        self.assertEqual(self.files(name), [f"{name}.mp3"])
+        self.assertAlmostEqual(length(self.tmp / "audio" / f"{name}.mp3"), 19, delta=3)
+        self.assertEqual(len(ib_listed(name)), 1)
 
-    def test_yt_dlp_runs_bundled_with_no_shell(self):
-        """The command is the bundled yt-dlp itself, never a shell or a
-        Homebrew path, and carries every flag Magpie depends on."""
-        server = self.start()
-        self.stash(server, "argv", "Argv")
-        argv = self.argv_log()[-1]
-        self.assertEqual(argv[0], str(HERE / "fake_tools" / "fake_yt_dlp.py"))
-        args = argv[1:]
-        for shell in ("/bin/zsh", "/bin/sh", "/bin/bash", "cmd.exe", "-c", "-l"):
-            self.assertNotIn(shell, args)
-        for arg in args:
-            self.assertNotIn(Path("/opt/homebrew"), Path(arg).parents)
-            self.assertNotIn(Path("/usr/local/bin"), Path(arg).parents)
-        for flag in ("--ignore-config", "--no-update", "--no-js-runtimes", "--newline",
-                     "--progress", "--no-playlist", "-x"):
-            self.assertIn(flag, args)
-        fake = str(HERE / "fake_tools" / "fake_tool.py")
-        self.assertEqual(args[args.index("--js-runtimes") + 1], "deno:" + fake)
-        self.assertEqual(args[args.index("--ffmpeg-location") + 1], fake)
-        self.assertEqual(args[args.index("--encoding") + 1], "utf-8")
-        self.assertEqual(args[args.index("--print") + 1], magpie_server.FILE_TEMPLATE)
-        self.assertEqual(args[-2:], ["--", "https://www.youtube.com/watch?v=argv"])
-        self.assertNotIn("--extractor-args", args)
+    def test_a_download_needs_nothing_but_the_bundled_tools(self):
+        """With PATH holding only the system folders, no Homebrew or other
+        yt-dlp or ffmpeg can be the one that runs."""
+        system_path = os.pathsep.join(["/usr/bin", "/bin"]) if sys.platform != "win32" \
+            else os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+        server = self.start(env={"PATH": system_path})
+        _, job = server.call("POST", "/jobs", {"url": ZOO, "format": "mp3", "playlist": False,
+                                               "record": {"title": "MagpieTest_MeAtTheZoo", "album": "MagpieTest"}})
+        done = server.stream("GET", f"/jobs/{job['id']}/events")[-1]
+        self.assertTrue(done["ok"], done.get("error"))
+        path = self.tmp / "audio" / "MagpieTest_MeAtTheZoo.mp3"
+        info = probe(path)
+        tags = {k.lower(): v for k, v in info["format"]["tags"].items()}
+        self.assertEqual((tags.get("album"), tags.get("title")), ("MagpieTest", "MagpieTest_MeAtTheZoo"))
+        self.assertEqual(tags.get("comment"), ZOO)
+        self.assertNotIn("track", tags)
+        self.assertEqual([s["codec_name"] for s in info["streams"] if s["codec_type"] == "audio"], ["mp3"])
+        self.assertAlmostEqual(length(path), 19, delta=3)
 
     def test_leaving_the_page_does_not_stop_the_job(self):
-        server = self.start(delay="0.3")
-        _, job = self.create(server, "leave", "Leave")
+        server = self.start()
+        _, job = self.create(server, ZOO, "Leave")
         conn, resp = server.open_stream("GET", f"/jobs/{job['id']}/events")
         first = json.loads(resp.readline())
         self.assertEqual(first["type"], "progress")
         conn.close()                     # the tab goes away mid-download
-        finished = server.wait_for(job["id"], lambda j: j["state"] in ("done", "failed"))
-        self.assertEqual(finished["state"], "done")
+        self.assertEqual(server.wait_for(job["id"], finished)["state"], "done")
         self.assertEqual(self.files("Leave"), ["Leave.mp3"])
 
     def test_restart_resumes_and_uploads_once(self):
-        uploads = self.tmp / "uploads.txt"
-        first = self.start(delay="0.5", upload_log=uploads)
-        _, job = self.create(first, "resume", "Resume")
-        first.wait_for(job["id"], lambda j: j["message"].get("phase") == "downloading")
+        name = self.sends(f"{RUN}_Resume")
+        first = self.start(ibroadcast=True)
+        _, job = self.create(first, BUNNY, name)
+        first.wait_for(job["id"], lambda j: j["message"].get("phase") in ("downloading", "extracting"))
         first.kill()                    # crash mid-download, no cleanup
 
-        second = self.start(delay="0.05", upload_log=uploads)
-        finished = second.wait_for(job["id"], lambda j: j["state"] in ("done", "failed"))
-        self.assertEqual(finished["state"], "done")
-        self.assertEqual(finished["message"]["message"], f"Saved to {shown(self.tmp / 'audio')} · backed up to iBroadcast")
-        self.assertEqual(self.files("Resume"), ["Resume.mp3"])
-        self.assertEqual(uploads.read_text().splitlines(), ["Resume.mp3"])
+        second = self.start(ibroadcast=True)
+        done = second.wait_for(job["id"], finished)
+        self.assertEqual(done["state"], "done", done)
+        self.assertEqual(done["message"]["message"], f"Saved to {shown(self.tmp / 'audio')} · backed up to iBroadcast")
+        self.assertEqual(self.files(name), [f"{name}.mp3"])
+        self.assertAlmostEqual(length(self.tmp / "audio" / f"{name}.mp3"), 635, delta=15)
+        self.assertEqual(len(ib_listed(name)), 1)
         log = second.log_path.read_text(encoding="utf-8")
         self.assertIn(f"resuming 1 job(s) left unfinished by the last run: ['{job['id']}']", log)
 
     def test_page_finds_its_jobs_by_video_and_playlist(self):
         server = self.start()
-        _, video = self.create(server, "abc123", "Found")
-        _, playlist = server.call("POST", "/jobs", {
-            "url": "https://www.youtube.com/playlist?list=PLx", "name": "List",
-            "format": "mp3", "playlist": True})
-        page = "https://www.youtube.com/watch?v=abc123&t=42&list=PLx&index=3"
+        _, video = self.create(server, ZOO, "Found")
+        _, playlist = server.call("POST", "/jobs", {"url": PLAYLIST, "name": "List", "format": "mp3", "playlist": True})
+        page = f"https://www.youtube.com/watch?v={video_id(ZOO)}&t=42&list=PLKT_OGlqzvdA&index=3"
         status, found = server.call("GET", "/jobs?url=" + urllib.parse.quote(page, safe=""))
         self.assertEqual(status, 200)
         self.assertEqual(found["video"]["id"], video["id"])
         self.assertEqual(found["playlist"]["id"], playlist["id"])
-        other = urllib.parse.quote("https://www.youtube.com/watch?v=zzz", safe="")
+        other = urllib.parse.quote(BUNNY, safe="")
         self.assertEqual(server.call("GET", "/jobs?url=" + other)[1], {"video": None, "playlist": None})
 
     def test_failure_is_reported_and_saved(self):
         server = self.start()
-        _, job = self.create(server, "fail", "Broken")
+        _, job = self.create(server, GONE, "Broken")
         done = server.stream("GET", f"/jobs/{job['id']}/events")[-1]
         self.assertFalse(done["ok"])
         self.assertEqual(done["error"], magpie_server.YOUTUBE_REFUSED)
         self.assertEqual(done["action"], "retry")
         self.assertEqual(server.call("GET", f"/jobs/{job['id']}")[1]["state"], "failed")
 
-    def test_playlist_job_counts_items(self):
+    def test_playlist_saves_every_song_under_its_own_name(self):
         server = self.start()
-        _, job = server.call("POST", "/jobs", {
-            "url": "https://www.youtube.com/playlist?list=PLabc", "name": "Mix",
-            "format": "mp3", "playlist": True})
+        entries = self.details(server, PLAYLIST)["entries"]
+        _, job = server.call("POST", "/jobs", {"url": PLAYLIST, "name": "Mix", "format": "mp3", "playlist": True})
         messages = server.stream("GET", f"/jobs/{job['id']}/events")
         counts = [(m["current"], m["total"]) for m in messages if m.get("phase") == "playlist_item"]
-        self.assertEqual(counts[-1], (3, 3))
-        self.assertTrue(messages[-1]["ok"])
-        self.assertEqual(messages[-1]["message"], "Saved 3 songs to audio › Mix")
-        self.assertEqual(sorted(p.name for p in (self.tmp / "audio" / "Mix").iterdir()),
-                         ["Item 1.mp3", "Item 2.mp3", "Item 3.mp3"])
+        self.assertEqual(counts[-1], (len(entries), len(entries)))
+        self.assertTrue(messages[-1]["ok"], messages[-1])
+        self.assertEqual(messages[-1]["message"], f"Saved {len(entries)} songs to audio › Mix")
+        saved = sorted((self.tmp / "audio" / "Mix").iterdir())
+        self.assertEqual(len(saved), len(entries), [p.name for p in saved])
+        titles = sorted({k.lower(): v for k, v in probe(p)["format"]["tags"].items()}["title"] for p in saved)
+        self.assertEqual(titles, sorted(e["title"] for e in entries))
+        names = {p.name for p in saved}
+        self.assertIn("Me at the zoo.mp3", names)
+        self.assertIn("Me at the Zoo (2).mp3", names)      # one name in any case is one file on a Mac
 
     def test_stash_without_a_name_takes_the_video_title(self):
         server = self.start()
-        status, job = self.create(server, "titled", "")
+        status, job = self.create(server, ZOO, "")
         self.assertEqual(status, 202)
-        done = server.wait_for(job["id"], lambda j: j["state"] in ("done", "failed"))
-        self.assertEqual(done["state"], "done")
-        self.assertEqual(done["name"], "titled")             # the stand-in's title is the video id
-        self.assertEqual(self.files("titled"), ["titled.mp3"])
-        args = self.argv_log()[-1]
-        self.assertEqual(args[args.index("-o") + 1], str(self.tmp / "audio" / "titled.%(ext)s"))
+        done = server.wait_for(job["id"], finished)
+        self.assertEqual((done["state"], done["name"]), ("done", ZOO_TITLE))
+        self.assertEqual(self.files(ZOO_TITLE), [f"{ZOO_TITLE}.mp3"])
 
-    def test_playlist_without_a_name_gets_a_job_name(self):
+    def test_playlist_without_a_name_is_named_after_the_playlist(self):
         server = self.start()
-        _, job = server.call("POST", "/jobs", {
-            "url": "https://www.youtube.com/playlist?list=PLnoname", "name": "",
-            "format": "mp3", "playlist": True})
-        done = server.wait_for(job["id"], lambda j: j["state"] in ("done", "failed"))
-        self.assertEqual((done["state"], done["name"]), ("done", "Playlist"))
-        self.assertTrue((self.tmp / "audio" / "Item 1.mp3").is_file())
+        expected = self.details(server, TINY_PLAYLIST)
+        _, job = server.call("POST", "/jobs", {"url": TINY_PLAYLIST, "name": "", "format": "mp3", "playlist": True})
+        done = server.wait_for(job["id"], finished)
+        self.assertEqual((done["state"], done["name"]), ("done", expected["title"]))
+        self.assertTrue((self.tmp / "audio" / f"{expected['entries'][0]['title']}.mp3").is_file())
 
     def test_recent_lists_running_and_failed_until_retried(self):
-        server = self.start(delay="0.3")
-        _, failed = self.create(server, "fail", "Broken")
+        server = self.start()
+        _, failed = self.create(server, GONE, "Broken")
         server.wait_for(failed["id"], lambda j: j["state"] == "failed")
-        _, running = self.create(server, "slow", "Slow")
+        _, running = self.create(server, BUNNY, "Slow")
         status, body = server.call("GET", "/jobs/recent")
         self.assertEqual(status, 200)
         self.assertEqual([j["id"] for j in body["jobs"]], [failed["id"], running["id"]])
-        _, again = self.create(server, "fail", "Broken")      # Try Again
+        _, again = self.create(server, GONE, "Broken")      # Try Again
         ids = [j["id"] for j in server.call("GET", "/jobs/recent")[1]["jobs"]]
         self.assertNotIn(failed["id"], ids)
         self.assertIn(again["id"], ids)
@@ -370,38 +465,34 @@ class JobQueueTests(ServerTestCase):
 
     def test_jobs_need_the_token(self):
         server = self.start()
-        _, job = self.create(server, "auth", "Auth")
+        _, job = self.create(server, ZOO, "Auth")
         self.assertEqual(server.call("GET", f"/jobs/{job['id']}", auth=False)[0], 401)
         self.assertEqual(server.call("POST", "/jobs", {"url": "x"}, auth=False)[0], 401)
 
     def test_link_title_names_the_video_or_playlist(self):
         server = self.start()
-        status, body = server.call("POST", "/link/title", {"url": "https://www.youtube.com/watch?v=abc&list=PLx"})
-        self.assertEqual((status, body), (200, {"title": "abc", "playlist": False}))
-        status, body = server.call("POST", "/link/title", {"url": "https://www.youtube.com/playlist?list=PLx"})
-        self.assertEqual((status, body), (200, {"title": "Playlist PLx", "playlist": True}))
-        status, body = server.call("POST", "/link/title", {"url": "https://www.youtube.com/watch?v=fail"})
+        status, body = server.call("POST", "/link/title", {"url": ZOO + "&list=PLKT_OGlqzvdA"})
+        self.assertEqual((status, body), (200, {"title": ZOO_TITLE, "playlist": False}))
+        status, body = server.call("POST", "/link/title", {"url": PLAYLIST})
+        self.assertEqual((status, body), (200, {"title": "Me at the zoo", "playlist": True}))
+        status, body = server.call("POST", "/link/title", {"url": GONE})
         self.assertEqual((status, body["title"]), (200, ""))
         self.assertEqual(server.call("POST", "/link/title", {"url": ""})[0], 400)
         self.assertEqual(server.call("POST", "/link/title", {"url": "x"}, auth=False)[0], 401)
-        args = self.argv_log()[0]
-        self.assertIn("--skip-download", args)
-        self.assertIn("--no-playlist", args)
 
-    def record_job(self, server, v, record, format="mp3"):
-        _, job = server.call("POST", "/jobs", {"url": f"https://www.youtube.com/watch?v={v}", "format": format,
-                                               "playlist": False, "record": record})
+    def record_job(self, server, url, record, format="mp3"):
+        _, job = server.call("POST", "/jobs", {"url": url, "format": format, "playlist": False, "record": record})
         return job, server.stream("GET", f"/jobs/{job['id']}/events")[-1]
 
     def test_the_name_rule_names_a_file_from_its_record(self):
         server = self.start()
         rule = [{"field": "album"}, {"text": "_"}, {"field": "title"}]
         self.assertEqual(server.call("POST", "/settings", {"name_rule": rule})[1]["name_rule"], rule)
-        job, done = self.record_job(server, "alb", {"title": "Track One", "album": "My Album"})
+        job, done = self.record_job(server, ZOO, {"title": "Track One", "album": "My Album"})
         self.assertTrue(done["ok"], done)
         self.assertEqual(job["name"], "My Album_Track One")
         self.assertEqual(self.files("My Album_Track One"), ["My Album_Track One.mp3"])
-        job, done = self.record_job(server, "solo", {"title": "Solo"})
+        job, done = self.record_job(server, ZOO, {"title": "Solo"})
         self.assertEqual(job["name"], "Solo")
         status, body = server.call("POST", "/stash/preview", {"format": "mp3", "record": {"title": "Solo", "album": "AC"}})
         self.assertEqual((status, body["places"]), (200, ["audio/AC_Solo.mp3"]))
@@ -412,16 +503,20 @@ class JobQueueTests(ServerTestCase):
         # A track number is written into the file but never names it.
         self.assertEqual(server.call("POST", "/settings", {"name_rule": [{"field": "track"}]})[1]["name_rule"], rule)
 
-    def test_video_size_reaches_yt_dlp(self):
+    def test_video_size_limits_the_download(self):
         server = self.start()
-        self.assertEqual(server.call("POST", "/settings", {"video_max_height": 1080})[1]["video_max_height"], 1080)
-        self.assertEqual(server.call("POST", "/settings", {"video_max_height": 999})[1]["video_max_height"], 1080)
-        _, job = self.create(server, "clip", "Clip", format="mp4")
-        self.assertTrue(server.stream("GET", f"/jobs/{job['id']}/events")[-1]["ok"])
-        args = self.argv_log()[-1]
-        self.assertEqual(args[args.index("-S") + 1], "res:1080")
-        self.stash(server, "song", "Song")
-        self.assertNotIn("-S", self.argv_log()[-1])           # the size limit is for video only
+        self.assertEqual(server.call("POST", "/settings", {"video_max_height": 720})[1]["video_max_height"], 720)
+        self.assertEqual(server.call("POST", "/settings", {"video_max_height": 999})[1]["video_max_height"], 720)
+        _, job = self.create(server, SONG, "Clip", format="mp4")
+        done = server.stream("GET", f"/jobs/{job['id']}/events")[-1]
+        self.assertTrue(done["ok"], done)
+        clip = self.tmp / "video" / "Clip.mp4"
+        heights = [s["height"] for s in probe(clip)["streams"] if s["codec_type"] == "video"]
+        self.assertEqual(heights, [720])
+        length(clip)
+        self.stash(server, ZOO, "Song")                      # the size limit is for video only
+        streams = probe(self.tmp / "audio" / "Song.mp3")["streams"]
+        self.assertEqual([s["codec_name"] for s in streams if s["codec_type"] == "audio"], ["mp3"])
 
     def test_delete_from_ibroadcast_is_on_until_turned_off(self):
         server = self.start()
@@ -432,15 +527,14 @@ class JobQueueTests(ServerTestCase):
     def test_stash_buttons_show_once_a_youtube_page_asks(self):
         server = self.start()
         self.assertFalse(server.call("GET", "/settings")[1]["stash_buttons"])
-        page = urllib.parse.quote("https://www.youtube.com/watch?v=seen", safe="")
-        self.assertEqual(server.call("GET", "/jobs?url=" + page)[0], 200)
+        self.assertEqual(server.call("GET", "/jobs?url=" + urllib.parse.quote(ZOO, safe=""))[0], 200)
         self.assertTrue(server.call("GET", "/settings")[1]["stash_buttons"])
 
     def test_stash_into_a_folder_inside_a_library_folder(self):
         server = self.start()
         inside = self.tmp / "audio" / "Soundtracks"
         inside.mkdir(parents=True)
-        status, job = self.create(server, "inside", "Inside", folder=str(inside))
+        status, job = self.create(server, ZOO, "Inside", folder=str(inside))
         self.assertEqual(status, 202, job)
         done = server.stream("GET", f"/jobs/{job['id']}/events")[-1]
         self.assertTrue(done["ok"], done)
@@ -450,146 +544,81 @@ class JobQueueTests(ServerTestCase):
         server = self.start()
         elsewhere = self.tmp / "elsewhere"
         elsewhere.mkdir()
-        status, job = self.create(server, "out", "Out", folder=str(elsewhere))
+        status, job = self.create(server, ZOO, "Out", folder=str(elsewhere))
         self.assertEqual(status, 202, job)
         self.assertIn(str(elsewhere), [f["path"] for f in server.call("GET", "/folders")[1]["folders"]])
         self.assertTrue(server.stream("GET", f"/jobs/{job['id']}/events")[-1]["ok"])
         self.assertTrue((elsewhere / "Out.mp3").is_file())
 
 
-class IBroadcastConfirmationTests(ServerTestCase):
+class IBroadcastBackupTests(ServerTestCase):
     """✅ means iBroadcast lists the file; every other outcome says why not."""
+
+    def first_download(self, name):
+        """What stashing ZOO as name saves, from a separate first run with no backup."""
+        other = Path(tempfile.mkdtemp(prefix="magpie-first-"))
+        self.addCleanup(shutil.rmtree, other, True)
+        server = self.start(tmp=other, backup=False)
+        _, job = self.create(server, ZOO, name)
+        self.assertTrue(server.stream("GET", f"/jobs/{job['id']}/events")[-1]["ok"])
+        server.kill()
+        return other / "audio" / f"{name}.mp3"
 
     def test_backup_off_says_so(self):
         server = self.start(backup=False)
-        done = self.stash(server, "off", "Off")[-1]
+        done = self.stash(server, ZOO, "Off")[-1]
         self.assertTrue(done["ok"])
         self.assertNotIn("backup_status", done)
         self.assertEqual(done["message"], f"Saved to {shown(self.tmp / 'audio')}")
 
     def test_missing_login_warns(self):
-        server = self.start(backup=True)          # on, but no token stored
-        done = self.stash(server, "nologin", "NoLogin")[-1]
+        server = self.start(backup=True)          # on, but no login stored
+        done = self.stash(server, ZOO, "NoLogin")[-1]
         self.assertTrue(done["ok"])
         self.assertEqual(done["backup_status"], "no_login")
         self.assertEqual(done["backup_action"], "connect_ibroadcast")
         self.assertEqual(done["backup_error"], "Not backed up: Magpie isn't connected to iBroadcast.")
         self.assertEqual(done["message"], f"Saved to {shown(self.tmp / 'audio')} · not backed up")
 
-    def test_upload_never_listed_warns(self):
-        uploads = self.tmp / "uploads.txt"
-        server = self.start(upload_log=uploads, env={"MAGPIE_FAKE_DROP": "1",
-                                                     "MAGPIE_FAKE_CONFIRM_TIMEOUT": "1.5"})
-        messages = self.stash(server, "dropped", "Dropped")
+    def test_an_upload_not_listed_in_time_warns(self):
+        name = self.sends(f"{RUN}_NotYet", wait=300)
+        server = self.start(ibroadcast=True, env={"MAGPIE_TEST_CONFIRM_TIMEOUT": "0"})
+        messages = self.stash(server, ZOO, name)
         done = messages[-1]
         self.assertIn("confirming", phases(messages))
         self.assertTrue(done["ok"])
         self.assertEqual(done["backup_status"], "unconfirmed")
         self.assertIn("Magpie keeps checking", done["backup_error"])
         self.assertEqual(done["message"], f"Saved to {shown(self.tmp / 'audio')} · waiting for iBroadcast to show it")
-        self.assertEqual(uploads.read_text().splitlines(), ["Dropped.mp3"])
 
-    def test_already_listed_is_skipped(self):
-        uploads = self.tmp / "uploads.txt"
-        Path(str(uploads) + ".json").write_text(json.dumps({self.fake_md5("Have"): ["Have", 1, 0]}))
-        server = self.start(upload_log=uploads)
-        done = self.stash(server, "have", "Have")[-1]
-        self.assertEqual(done["message"], f"Saved to {shown(self.tmp / 'audio')} · already in iBroadcast")
-        self.assertFalse(uploads.exists(), "nothing should have been uploaded")
+    def test_a_song_already_in_ibroadcast_is_not_sent_again(self):
+        name = self.sends(f"{RUN}_Have")
+        server = self.start(ibroadcast=True)
+        first = self.stash(server, ZOO, name)[-1]
+        self.assertEqual(first["message"], f"Saved to {shown(self.tmp / 'audio')} · backed up to iBroadcast")
+        again = self.stash(server, ZOO, name)[-1]
+        self.assertEqual(again["message"], f"Saved to {shown(self.tmp / 'audio')} · already in iBroadcast")
+        self.assertEqual(len(ib_listed(name)), 1)
 
     def test_sent_long_ago_but_never_listed_is_sent_again(self):
         """Magpie's own record alone does not count as 'already there'."""
-        uploads = self.tmp / "uploads.txt"
-        (self.tmp / "ibroadcast-sent.json").write_text(json.dumps({self.fake_md5("Lost"): 0}))
-        server = self.start(upload_log=uploads)
-        done = self.stash(server, "lost", "Lost")[-1]
+        name = self.sends(f"{RUN}_Lost")
+        (self.tmp / "ibroadcast-sent.json").write_text(json.dumps({md5(self.first_download(name)): 0}))
+        server = self.start(ibroadcast=True)
+        done = self.stash(server, ZOO, name)[-1]
         self.assertEqual(done["message"], f"Saved to {shown(self.tmp / 'audio')} · backed up to iBroadcast")
-        self.assertEqual(uploads.read_text().splitlines(), ["Lost.mp3"])
+        self.assertEqual(len(ib_listed(name)), 1)
 
     def test_sent_moments_ago_is_waited_for_not_sent_twice(self):
-        uploads = self.tmp / "uploads.txt"
-        (self.tmp / "ibroadcast-sent.json").write_text(json.dumps({self.fake_md5("Fresh"): time.time()}))
-        server = self.start(upload_log=uploads, env={"MAGPIE_FAKE_CONFIRM_TIMEOUT": "60"})
-        _, job = self.create(server, "fresh", "Fresh")
+        name = self.sends(f"{RUN}_Fresh")
+        earlier = self.first_download(name)
+        (self.tmp / "ibroadcast-sent.json").write_text(json.dumps({md5(earlier): time.time()}))
+        server = self.start(ibroadcast=True)
+        _, job = self.create(server, ZOO, name)
         server.wait_for(job["id"], lambda j: j["message"].get("phase") == "confirming")
-        self.assertFalse(uploads.exists(), "a file sent moments ago must not be sent again")
-        # The earlier copy finishes processing and shows up in the library.
-        Path(str(uploads) + ".json").write_text(json.dumps({self.fake_md5("Fresh"): ["Fresh", 1, 0]}))
-        finished = server.wait_for(job["id"], lambda j: j["state"] in ("done", "failed"))
-        self.assertEqual(finished["message"]["message"], f"Saved to {shown(self.tmp / 'audio')} · backed up to iBroadcast")
-        self.assertFalse(uploads.exists())
-
-
-class InLibraryTests(unittest.TestCase):
-    """in_library against canned iBroadcast answers, no server or network."""
-
-    def setUp(self):
-        self.saved = (magpie_ibroadcast.library_md5s, magpie_ibroadcast.fetch_library)
-        self.tmp = Path(tempfile.mkdtemp(prefix="magpie-inlib-"))
-        self.song = self.tmp / "AC_Revelations_WoundedEagle.mp3"
-        self.song.write_bytes(b"x" * 1234)
-
-    def tearDown(self):
-        magpie_ibroadcast.library_md5s, magpie_ibroadcast.fetch_library = self.saved
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def library(self, *rows):
-        tracks = {"map": {"title": 0, "size": 1, "trashed": 2, "artists_additional_map": {"x": 0}}}
-        for n, row in enumerate(rows):
-            tracks[str(n)] = list(row)
-        return lambda token: {"tracks": tracks}
-
-    def test_checksum_match_counts(self):
-        magpie_ibroadcast.library_md5s = lambda token: {"abc"}
-        magpie_ibroadcast.fetch_library = self.library()
-        self.assertEqual(magpie_ibroadcast.in_library({self.song: "abc"}, {}), {self.song})
-
-    def test_title_and_size_count_before_the_checksum_appears(self):
-        magpie_ibroadcast.library_md5s = lambda token: set()
-        magpie_ibroadcast.fetch_library = self.library(("AC_Revelations_WoundedEagle", 1234, False))
-        self.assertEqual(magpie_ibroadcast.in_library({self.song: "abc"}, {}), {self.song})
-
-    def test_wrong_size_or_trashed_does_not_count(self):
-        magpie_ibroadcast.library_md5s = lambda token: set()
-        magpie_ibroadcast.fetch_library = self.library(("AC_Revelations_WoundedEagle", 999, False),
-                                                       ("AC_Revelations_WoundedEagle", 1234, True))
-        self.assertEqual(magpie_ibroadcast.in_library({self.song: "abc"}, {}), set())
-
-
-@unittest.skipUnless(os.environ.get("MAGPIE_TEST_REAL"), "set MAGPIE_TEST_REAL=1 to download from YouTube")
-class RealDownloadTest(unittest.TestCase):
-    """One real download with nothing but the bundled tools."""
-
-    def test_real_video_through_the_queue(self):
-        tmp = Path(tempfile.mkdtemp(prefix="magpie-real-"))
-        system_path = os.pathsep.join(["/usr/bin", "/bin"]) if sys.platform != "win32" \
-            else os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
-        server = Server(tmp, real=True, env={"PATH": system_path})
-        try:
-            body = {"url": "https://www.youtube.com/watch?v=jNQXAC9IVRw", "format": "mp3", "playlist": False,
-                    "record": {"title": "MagpieTest_MeAtTheZoo", "album": "MagpieTest"}}
-            _, job = server.call("POST", "/jobs", body)
-            messages = server.stream("GET", f"/jobs/{job['id']}/events")
-            done = messages[-1]
-            self.assertTrue(done["ok"], done.get("error"))
-            path = tmp / "audio" / "MagpieTest_MeAtTheZoo.mp3"
-            self.assertTrue(path.is_file())
-            bin_dir = Path(os.environ.get("MAGPIE_TEST_BIN") or tmp / "bin")
-            ffprobe = bin_dir / ("ffprobe.exe" if sys.platform == "win32" else "ffprobe")
-            probe = subprocess.run(
-                [str(ffprobe), "-v", "error", "-show_entries", "format_tags", "-of", "json", str(path)],
-                capture_output=True, text=True)
-            tags = {k.lower(): v for k, v in json.loads(probe.stdout)["format"]["tags"].items()}
-            print(f"\n  phases: {sorted(set(phases(messages)))}\n  message: {done['message']}"
-                  f"\n  file: {path.name} ({path.stat().st_size} bytes)\n  tags: {tags}"
-                  f"\n  server PATH: {system_path}")
-            self.assertEqual(tags.get("album"), "MagpieTest")
-            self.assertEqual(tags.get("title"), "MagpieTest_MeAtTheZoo")
-            self.assertNotIn("track", tags)
-        finally:
-            server.kill()
-            shutil.rmtree(tmp, ignore_errors=True)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        self.assertEqual(ib_tracks(name), [], "a file sent moments ago must not be sent again")
+        # The earlier copy arrives in iBroadcast while the server waits for it.
+        magpie_ibroadcast.upload_file(earlier, ib_token())
+        done = server.wait_for(job["id"], finished)
+        self.assertEqual(done["message"]["message"], f"Saved to {shown(self.tmp / 'audio')} · backed up to iBroadcast")
+        self.assertEqual(len(ib_listed(name)), 1)

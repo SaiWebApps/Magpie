@@ -62,12 +62,6 @@ of `magpie.user.js` — Tampermonkey only applies an update when the version
 increases — then either wait for its update check or force one from the
 Tampermonkey dashboard.
 
-For development, `magpie-disk.user.js` loads both files straight from
-`/Applications/Magpie`, so an edit is live after a page reload. It needs
-"Allow access to file URLs" on for Tampermonkey; install it from
-`http://127.0.0.1:7865/magpie-disk.user.js` and turn the URL-installed script
-off.
-
 Reload any YouTube video — the **Stash** button appears in the action bar.
 
 ## Where Magpie keeps its files
@@ -296,7 +290,7 @@ make restart     Restart the server (Magpie starts it again within seconds)
 make status      Check if server is running
 make check       Install any missing bundled tool and check each one runs
 make logs        Tail the server log
-make test        Run the server tests (no network; never touches the live server)
+make test        Run every test
 
 make ibroadcast-login    Authorize iBroadcast backup (one time)
 make ibroadcast-status   Check the iBroadcast connection

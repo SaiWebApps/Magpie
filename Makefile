@@ -9,14 +9,21 @@ BASE_PY     := $(firstword $(foreach p,python3.13 python3.12 python3.11,$(shell 
 # server-command.json makes the app run the server from this checkout, so a
 # Python edit takes effect on `make restart`.
 APP_BUILT   := $(CURDIR)/desktop/src-tauri/target/release/bundle/macos/Magpie.app
+APP_STAMP   := $(CURDIR)/build/app.built
+APP_SOURCES := $(wildcard magpie*.py) stash_form.js magpie.user.js requirements.txt \
+               $(shell find desktop/src desktop/src-tauri/src desktop/src-tauri/capabilities -type f ! -name '*.test.ts' 2>/dev/null) \
+               desktop/package.json desktop/src-tauri/Cargo.toml desktop/src-tauri/tauri.conf.json
 APP         := /Applications/Magpie.app
 SERVER_CMD  := $(DATA_DIR)/server-command.json
 # A separate LaunchAgent for the server would start a second copy on the same
 # port as the app's, so install removes this one if it is present.
 OLD_AGENT   := $(HOME)/Library/LaunchAgents/com.magpie.stash-server.plist
+# A shell that sends its traffic through a proxy hands those settings to an
+# app it opens, and the server could then not reach iBroadcast.
+OPEN_APP    := env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy -u NO_PROXY -u no_proxy open "$(APP)"
 
 .PHONY: install uninstall reinstall start stop restart status check deps app logs help \
-        ibroadcast-login ibroadcast-status test
+        ibroadcast-login ibroadcast-status test test-one test-mac userscript quit-app
 
 help: ## Show available targets
 	@grep -E '^[a-z].*:.*##' $(MAKEFILE_LIST) | sed 's/:.*## /\t/' | column -t -s '	'
@@ -37,37 +44,44 @@ app: deps ## Build Magpie.app with the server bundled inside it
 		--add-data "$(CURDIR)/magpie.user.js:." --add-data "$(CURDIR)/stash_form.js:." --collect-all beets --collect-all mediafile --collect-all confuse \
 		--hidden-import watchdog.observers.fsevents --hidden-import send2trash.mac magpie_server.py
 	@cd "$(CURDIR)/desktop" && npm install --no-audit --no-fund --silent && npx tauri build --bundles app
+	@mkdir -p "$(dir $(APP_STAMP))" && touch "$(APP_STAMP)"
 	@echo "Built: $(APP_BUILT)"
 
 install: check app ## Install Magpie.app, make it run this checkout's server, and start it
 	@launchctl bootout gui/$$(id -u) "$(OLD_AGENT)" 2>/dev/null || true
 	@rm -f "$(OLD_AGENT)"
-	@osascript -e 'quit app "Magpie"' 2>/dev/null || true
+	@$(MAKE) --no-print-directory quit-app
 	@rm -rf "$(APP)" && cp -R "$(APP_BUILT)" "$(APP)"
 	@printf '["%s", "%s"]\n' "$(VENV_PY)" "$(SERVER)" > "$(SERVER_CMD)"
-	@open "$(APP)"
+	@$(OPEN_APP)
 	@$(MAKE) --no-print-directory wait-for-server
 	@echo "Installed: $(APP) (server: $(SERVER))"
 
 uninstall: ## Quit Magpie and stop it starting at login (the app and your files stay)
-	@osascript -e 'quit app "Magpie"' 2>/dev/null || true
+	@$(MAKE) --no-print-directory quit-app
 	@rm -f "$(HOME)/Library/LaunchAgents/Magpie.plist" "$(OLD_AGENT)"
 	@echo "Magpie no longer starts at login. Delete $(APP) to remove it."
 
 reinstall: uninstall install ## Uninstall then install fresh
 
 start: ## Start Magpie, which starts the server
-	@open "$(APP)"
+	@$(OPEN_APP)
 	@$(MAKE) --no-print-directory wait-for-server
 
 stop: ## Quit Magpie, which stops the server
-	@osascript -e 'quit app "Magpie"' 2>/dev/null || true
+	@$(MAKE) --no-print-directory quit-app
 	@echo "Stopped."
+
+# A quit that doesn't take fails here, instead of leaving the old app running.
+quit-app:
+	@osascript -e 'quit app "Magpie"' 2>/dev/null || true
+	@for i in $$(seq 1 20); do pgrep -qx magpie || exit 0; sleep 0.5; done; \
+		echo "Magpie didn't quit."; exit 1
 
 restart: ## Restart the server; Magpie starts it again within seconds
 	@pkill -TERM -f "$(SERVER)" 2>/dev/null || pkill -TERM -f "Magpie.app/Contents/Resources/server" 2>/dev/null || true
 	@sleep 1
-	@pgrep -qx magpie || open "$(APP)"
+	@pgrep -qx magpie || $(OPEN_APP)
 	@$(MAKE) --no-print-directory wait-for-server
 
 wait-for-server:
@@ -85,8 +99,26 @@ status: ## Check if the server is running
 logs: ## Tail the server log
 	@tail -f "$(MAGPIE_LOG)"
 
-test: ## Run the server tests (no network; never touches the live server)
-	@"$(VENV_PY)" -m unittest discover -s "$(CURDIR)/tests" -v
+$(APP_STAMP): $(APP_SOURCES)
+	@$(MAKE) --no-print-directory app
+
+# The click tests' own Mac (tests/click_test_mac.py): Tart, the macOS image and
+# the test packages, set up once, so the app window and YouTube tests never use
+# this screen. They test the Magpie.app built from this checkout.
+test-mac: deps $(APP_STAMP)
+	@test -d "$(APP_BUILT)" || $(MAKE) --no-print-directory app
+	@"$(VENV_PY)" "$(CURDIR)/tests/click_test_mac.py"
+
+test: check deps test-mac ## Run every test: the server, the app window, the YouTube buttons, the app's code and its type check
+	@cd "$(CURDIR)/desktop" && npm install --no-audit --no-fund --silent
+	@"$(VENV_PY)" "$(CURDIR)/tests/run.py"
+
+test-one: check deps test-mac ## Run one test, a class or a file of tests: make test-one TEST=test_app.AppTests.test_01_window
+	@test -n "$(TEST)" || { echo "  Name the test: make test-one TEST=<module>[.<Class>[.<test>]]"; exit 1; }
+	@"$(VENV_PY)" "$(CURDIR)/tests/run.py" "$(TEST)"
+
+userscript: deps ## Put Magpie's buttons on YouTube: install magpie.user.js in the browser's Tampermonkey, delete any other Magpie script
+	@"$(VENV_PY)" "$(CURDIR)/tests/tampermonkey.py"
 
 ibroadcast-login: ## Authorize iBroadcast backup (one time, opens a code prompt)
 	@python3 -u "$(CURDIR)/magpie_ibroadcast.py" login

@@ -1,205 +1,481 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Button, Dialog, Heading, ListBox, ListBoxItem, Menu, MenuItem, MenuTrigger, Modal, ModalOverlay, Popover, Select,
-  SelectValue, Separator, Switch,
+  SelectValue, Separator, Switch, Tab, TabList, TabPanel, Tabs,
 } from "react-aria-components";
 import {
-  api, openInBrowser, pickFolder, reveal, SERVER, setStartAtLogin, startAtLogin,
-  type Account, type Folder, type IBroadcastState, type RulePart, type Settings,
+  api, ApiError, inTauri, openInBrowser, pickFolder, reveal, SERVER, ServerStarting, setStartAtLogin, SOMETHING_WRONG,
+  startAtLogin, type Folder, type IBroadcastState, type RulePart, type Settings,
 } from "./api";
+import { ConnectSheet, useConnect } from "./Connect";
+import { CHEVRONS, FOLDER, GEAR, NOTE } from "./icons";
+import ibIcon from "./assets/ibroadcast.png";
 
-type Props = {
-  open: boolean;
-  section: "top" | "youtube";
-  onClose: () => void;
-  account: Account;
-  folders: Folder[];
-  onFolders: (folders: Folder[]) => void;
-  onConnect: () => void;
-  onDisconnected: (state: IBroadcastState) => void;
-  onFail: (e: unknown) => void;
-  onNotice: (text: string) => void;
-};
+type TabKey = "general" | "library" | "ibroadcast";
+const TABS: { key: TabKey; label: string }[] = [
+  { key: "general", label: "General" }, { key: "library", label: "Library" }, { key: "ibroadcast", label: "iBroadcast" },
+];
 
-const VIDEO_HEIGHTS: [number, string][] = [[0, "Best"], [2160, "2160p"], [1440, "1440p"], [1080, "1080p"], [720, "720p"]];
+const VIDEO_HEIGHTS: [number, string][] = [[0, "Best available"], [2160, "4K"], [1440, "1440p"], [1080, "1080p"], [720, "720p"]];
+
+type DeleteChoice = "keep" | "trash" | "later" | "now";
+const DELETE_CHOICES: [DeleteChoice, string][] = [
+  ["keep", "Keep it on iBroadcast"], ["trash", "Move it to iBroadcast's trash"],
+  ["later", "Delete it from iBroadcast after 30 days"], ["now", "Delete it from iBroadcast right away"],
+];
+
 const FIELD_LABELS = { title: "Title", artist: "Artist", album: "Album" } as const;
 type RuleField = keyof typeof FIELD_LABELS;
+type Sample = Record<RuleField, string>;
 
-export default function SettingsDialog(props: Props) {
-  const { open, onClose } = props;
+const PRESETS: RulePart[][] = [
+  [{ field: "title" }],
+  [{ field: "artist" }, { text: " - " }, { field: "title" }],
+  [{ field: "title" }, { text: " - " }, { field: "artist" }],
+  [{ field: "artist" }, { text: " - " }, { field: "album" }, { text: " - " }, { field: "title" }],
+];
+const FALLBACK_SAMPLE: Sample = { title: "One More Time", artist: "Daft Punk", album: "Discovery" };
+
+const sameRule = (a: RulePart[], b: RulePart[]) => JSON.stringify(a) === JSON.stringify(b);
+
+/** As the server names files: text between fields shows only between two
+ * fields that have a value. */
+function renderName(rule: RulePart[], sample: Sample): string {
+  let out = "", pending = "";
+  for (const part of rule) {
+    if ("text" in part) { pending += part.text; continue; }
+    const value = sample[part.field];
+    if (!value) { pending = ""; continue; }
+    if (out) out += pending;
+    pending = "";
+    out += value;
+  }
+  return `${out}.mp3`;
+}
+
+async function currentWindow() {
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  return getCurrentWindow();
+}
+
+/** Tells the library window to show what changed here. */
+async function changed() {
+  if (!inTauri) return;
+  const { emit } = await import("@tauri-apps/api/event");
+  await emit("settings-changed");
+}
+
+type Notice = { text: string; tone: "info" | "error" };
+
+export default function SettingsWindow() {
+  const start = (window as { __MAGPIE_SETTINGS_TAB__?: string }).__MAGPIE_SETTINGS_TAB__;
+  const [tab, setTab] = useState<TabKey>(TABS.some((t) => t.key === start) ? start as TabKey : "general");
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [folders, setFolders] = useState<Folder[]>([]);
+  const [ib, setIb] = useState<IBroadcastState | null>(null);
+  const [login, setLogin] = useState<boolean | null>(null);
+  const [sample, setSample] = useState<Sample>(FALLBACK_SAMPLE);
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const [starting, setStarting] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const shown = useRef(false);
+
+  const fail = useCallback((e: unknown) => {
+    if (e instanceof ServerStarting) { setStarting(true); return; }
+    setNotice({ tone: "error", text: e instanceof ApiError ? e.message : SOMETHING_WRONG });
+  }, []);
+
+  const load = useCallback(async () => {
+    try {
+      const [s, f, i] = await Promise.all([api.settings(), api.folders(), api.ibroadcast()]);
+      setSettings(s); setFolders(f.folders); setIb(i); setStarting(false);
+    } catch (e) { fail(e); }
+  }, [fail]);
+
+  useEffect(() => {
+    load();
+    startAtLogin().then(setLogin).catch(() => setLogin(null));
+    api.library().then((library) => {
+      // The shortest song whose title, artist and album all differ makes the
+      // clearest examples.
+      const differ = (a: string, b: string) => a.toLowerCase() !== b.toLowerCase();
+      const full = library.songs.filter((s) => s.kind === "audio" && s.title && s.artist && s.album
+        && differ(s.title, s.artist) && differ(s.title, s.album) && differ(s.artist, s.album));
+      const size = (s: { title: string; artist: string; album: string }) => s.title.length + s.artist.length + s.album.length;
+      const song = full.reduce<(typeof full)[number] | undefined>((best, s) => (!best || size(s) < size(best) ? s : best), undefined);
+      if (song) setSample({ title: song.title, artist: song.artist, album: song.album });
+    }).catch(() => {});
+  }, [load]);
+
+  // Until the server answers, keep asking; afterwards, catch changes made
+  // elsewhere (the library window, iBroadcast, a YouTube page).
+  useEffect(() => {
+    const timer = setInterval(load, starting || !settings ? 2000 : 5000);
+    window.addEventListener("focus", load);
+    return () => { clearInterval(timer); window.removeEventListener("focus", load); };
+  }, [load, starting, settings]);
+
+  useEffect(() => {
+    if (!inTauri) return;
+    let stop: (() => void) | undefined;
+    import("@tauri-apps/api/event").then(({ listen }) => listen<string>("settings-tab", (e) => {
+      if (TABS.some((t) => t.key === e.payload)) setTab(e.payload as TabKey);
+    })).then((unlisten) => { stop = unlisten; });
+    return () => stop?.();
+  }, []);
+
+  // Each tab opens the window to its height, keeping the width the person
+  // chose; a window made shorter by hand scrolls. setSize can count the title
+  // bar, so the content area is measured afterwards and the difference added.
+  const loaded = !!settings;
+  useLayoutEffect(() => {
+    if (!inTauri || !root.current) return;
+    const el = root.current;
+    let cancelled = false;
+    const fit = async () => {
+      const { LogicalSize } = await import("@tauri-apps/api/dpi");
+      const w = await currentWindow();
+      const want = Math.min(Math.ceil(el.offsetHeight), 760);
+      const width = window.innerWidth;
+      await w.setSize(new LogicalSize(width, want));
+      const got = (await w.innerSize()).height / (await w.scaleFactor());
+      if (!cancelled && Math.abs(got - want) > 1) await w.setSize(new LogicalSize(width, want + (want - got)));
+      if (!cancelled && !shown.current && (loaded || starting)) {
+        shown.current = true;
+        await w.show();
+        await w.setFocus();
+      }
+    };
+    fit();
+    return () => { cancelled = true; };
+  }, [tab, loaded, starting, ib?.account, folders.length]);
+
+  useEffect(() => {
+    const label = TABS.find((t) => t.key === tab)?.label ?? "Settings";
+    if (inTauri) currentWindow().then((w) => w.setTitle(label));
+    else document.title = label;
+  }, [tab]);
+
+  useEffect(() => {
+    if (notice?.tone !== "info") return;
+    const timer = setTimeout(() => setNotice((n) => (n === notice ? null : n)), 5000);
+    return () => clearTimeout(timer);
+  }, [notice]);
+
+  const save = async (changes: Partial<Settings>) => {
+    try { setSettings(await api.saveSettings(changes)); changed(); } catch (e) { fail(e); }
+  };
+  const folderCall = async (run: () => Promise<{ folders: Folder[] }>) => {
+    try { setFolders((await run()).folders); changed(); } catch (e) { fail(e); }
+  };
+
+  const onConnected = useCallback(() => { setNotice({ tone: "info", text: "Connected to iBroadcast" }); load(); changed(); }, [load]);
+  const { connect, open: connectOpen, setOpen: setConnectOpen } = useConnect(setIb, onConnected, fail);
+
+  return (
+    <div ref={root} className="settings-window">
+      <Tabs selectedKey={tab} onSelectionChange={(key) => setTab(key as TabKey)}>
+        <TabList aria-label="Settings" className="tab-bar">
+          <Tab id="general" className="tab">{GEAR}<span>General</span></Tab>
+          <Tab id="library" className="tab">{NOTE}<span>Library</span></Tab>
+          <Tab id="ibroadcast" className="tab"><img className="fav" src={ibIcon} alt="" /><span>iBroadcast</span></Tab>
+        </TabList>
+        {!settings ? <div className="settings-loading"><span className="spin" aria-hidden /></div> : (
+          <>
+            <TabPanel id="general" className="tab-panel">
+              <General settings={settings} login={login} onLogin={async (on) => {
+                try { await setStartAtLogin(on); setLogin(on); } catch { setNotice({ tone: "error", text: "Magpie couldn't change that. Try again." }); }
+              }} onRefresh={load} />
+            </TabPanel>
+            <TabPanel id="library" className="tab-panel">
+              <LibraryTab settings={settings} folders={folders} sample={sample} save={save} folderCall={folderCall} />
+            </TabPanel>
+            <TabPanel id="ibroadcast" className="tab-panel">
+              <IBroadcastTab settings={settings} ib={ib} save={save} onConnect={connect} onDisconnect={async () => {
+                try { setIb(await api.disconnect()); changed(); setNotice({ tone: "info", text: "Disconnected from iBroadcast" }); } catch (e) { fail(e); }
+              }} />
+            </TabPanel>
+          </>
+        )}
+      </Tabs>
+
+      {notice && (
+        <div className="toast glass" role="status">
+          {notice.tone === "info" ? <span className="ok">✓</span> : <span className="ic crit">✕</span>}
+          <span className="toast-text">{notice.text}</span>
+          <Button className="x" aria-label="Dismiss" onPress={() => setNotice(null)}>✕</Button>
+        </div>
+      )}
+
+      <ConnectSheet open={connectOpen} ib={ib} onOpenChange={setConnectOpen} onRetry={connect} />
+    </div>
+  );
+}
+
+// ---- layout ----
+
+function Group({ title, children }: { title?: string; children: React.ReactNode }) {
+  return (
+    <section className="group">
+      {title && <h3 className="group-title">{title}</h3>}
+      <div className="group-box">{children}</div>
+    </section>
+  );
+}
+
+function Row({ label, children }: { label: React.ReactNode; children?: React.ReactNode }) {
+  return <div className="row"><span className="row-name">{label}</span><div className="row-control">{children}</div></div>;
+}
+
+function SwitchRow({ label, on, disabled, onChange }: { label: string; on: boolean; disabled?: boolean; onChange: (on: boolean) => void }) {
+  return (
+    <Switch className="row switch-row" isSelected={on} isDisabled={disabled} onChange={onChange}>
+      <span className="row-name">{label}</span><span className="track" />
+    </Switch>
+  );
+}
+
+function Choice<K extends string | number>({ label, value, options, onChange }: {
+  label: string; value: K; options: [K, string][]; onChange: (value: K) => void;
+}) {
+  return (
+    <Select aria-label={label} selectedKey={String(value)}
+      onSelectionChange={(key) => {
+        const picked = options.find(([k]) => String(k) === key);
+        if (picked) onChange(picked[0]);
+      }}>
+      <Button className="btn popup"><SelectValue /><span className="chev" aria-hidden>{CHEVRONS}</span></Button>
+      <Popover className="pop glass menu-pop" placement="bottom end" offset={4}>
+        <ListBox className="suggest-list">
+          {options.map(([k, text]) => <ListBoxItem key={String(k)} id={String(k)} textValue={text} className="mi">{text}</ListBoxItem>)}
+        </ListBox>
+      </Popover>
+    </Select>
+  );
+}
+
+// ---- General ----
+
+function General({ settings, login, onLogin, onRefresh }: {
+  settings: Settings; login: boolean | null; onLogin: (on: boolean) => void; onRefresh: () => void;
+}) {
+  const [setup, setSetup] = useState(false);
+  return (
+    <>
+      <Group>
+        <SwitchRow label="Open at Login" on={!!login} disabled={login === null} onChange={onLogin} />
+        <Row label="Buttons on YouTube">
+          {settings.stash_buttons ? <span className="muted">Installed</span>
+            : <Button className="btn" onPress={() => setSetup(true)}>Set Up…</Button>}
+        </Row>
+      </Group>
+      <SetUpSheet open={setup} installed={settings.stash_buttons} onClose={() => setSetup(false)} onCheck={onRefresh} />
+    </>
+  );
+}
+
+/** One step at a time. The last one waits until a YouTube page has talked to
+ * Magpie, which is how Magpie knows the buttons are there. */
+function SetUpSheet({ open, installed, onClose, onCheck }: {
+  open: boolean; installed: boolean; onClose: () => void; onCheck: () => void;
+}) {
+  const [step, setStep] = useState(1);
+  useEffect(() => { if (open) setStep(1); }, [open]);
+  useEffect(() => {
+    if (!open || step !== 3 || installed) return;
+    const timer = setInterval(onCheck, 2000);
+    return () => clearInterval(timer);
+  }, [open, step, installed, onCheck]);
+
+  const done = step === 3 && installed;
   return (
     <ModalOverlay isOpen={open} onOpenChange={(o) => !o && onClose()} isDismissable className="overlay">
-      <Modal className="sheet settings-sheet">
-        <Dialog aria-label="Settings" className="sheet-dialog">
-          <SettingsBody {...props} />
+      <Modal className="sheet setup-sheet">
+        <Dialog className="sheet-dialog" aria-label="Set up the buttons on YouTube">
+          {done ? (
+            <>
+              <Heading slot="title"><span className="ic good">✓</span> Magpie's buttons are on YouTube</Heading>
+              <div className="sheet-buttons"><Button className="btn primary" autoFocus onPress={onClose}>Done</Button></div>
+            </>
+          ) : (
+            <>
+              <span className="step">Step {step} of 3</span>
+              {step === 1 && <>
+                <Heading slot="title">Get Tampermonkey for your browser</Heading>
+                <Button className="btn" onPress={() => openInBrowser("https://www.tampermonkey.net/")}>Get Tampermonkey</Button>
+              </>}
+              {step === 2 && <>
+                <Heading slot="title">Add Magpie's buttons to Tampermonkey</Heading>
+                <Button className="btn" onPress={() => openInBrowser(`${SERVER}/magpie.user.js`)}>Add Buttons</Button>
+              </>}
+              {step === 3 && <>
+                <Heading slot="title">Open any YouTube video</Heading>
+                <p className="muted"><span className="spin" aria-hidden /> Waiting for YouTube…</p>
+              </>}
+              <div className="sheet-buttons">
+                {step === 1 ? <Button className="btn" onPress={onClose}>Cancel</Button>
+                  : <Button className="btn" onPress={() => setStep(step - 1)}>Back</Button>}
+                {step < 3 ? <Button className="btn primary" onPress={() => setStep(step + 1)}>Continue</Button>
+                  : <Button className="btn primary" onPress={() => openInBrowser("https://www.youtube.com/")}>Open YouTube</Button>}
+              </div>
+            </>
+          )}
         </Dialog>
       </Modal>
     </ModalOverlay>
   );
 }
 
-function SettingsBody({ section, onClose, account, folders, onFolders, onConnect, onDisconnected, onFail, onNotice }: Props) {
-  const [settings, setSettings] = useState<Settings | null>(null);
-  const [login, setLogin] = useState<boolean | null>(null);
-  const youtube = useRef<HTMLElement>(null);
+// ---- Library ----
 
-  useEffect(() => {
-    api.settings().then(setSettings).catch(onFail);
-    startAtLogin().then(setLogin).catch(() => setLogin(null));
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+function LibraryTab({ settings, folders, sample, save, folderCall }: {
+  settings: Settings; folders: Folder[]; sample: Sample;
+  save: (changes: Partial<Settings>) => void;
+  folderCall: (run: () => Promise<{ folders: Folder[] }>) => void;
+}) {
+  const [picked, setPicked] = useState<string | null>(null);
+  const songs = folders.find((f) => f.audio_default);
+  const videos = folders.find((f) => f.video_default);
+  const others = folders.filter((f) => !f.audio_default && !f.video_default);
+  const selected = others.find((f) => f.path === picked);
 
-  useEffect(() => {
-    if (settings && section === "youtube") youtube.current?.scrollIntoView({ block: "start" });
-  }, [settings, section]);
-
-  const save = async (changes: Partial<Settings>) => {
-    try { setSettings(await api.saveSettings(changes)); } catch (e) { onFail(e); }
-  };
-
-  const folderCall = async (run: () => Promise<{ folders: Folder[] }>) => {
-    try { onFolders((await run()).folders); } catch (e) { onFail(e); }
-  };
-  const change = async (kind: "audio" | "video") => {
+  const choose = async (kind: "audio" | "video") => {
     const path = await pickFolder(kind === "audio" ? "Save songs to" : "Save videos to");
-    if (!path) return;
-    folderCall(async () => { await api.addFolder(path); return api.setDefault(kind, path); });
-  };
-  const addFolder = async () => {
-    const path = await pickFolder("Add a Folder");
-    if (path) folderCall(() => api.addFolder(path));
+    if (path) folderCall(async () => { await api.addFolder(path); return api.setDefault(kind, path); });
   };
   const locate = async (folder: Folder) => {
     const path = await pickFolder(`Where is “${folder.name}” now?`);
     if (!path) return;
-    try {
+    folderCall(async () => {
       await api.addFolder(path);
       if (folder.audio_default) await api.setDefault("audio", path);
       if (folder.video_default) await api.setDefault("video", path);
-      onFolders((await api.removeFolder(folder.path)).folders);
-    } catch (e) { onFail(e); }
+      return api.removeFolder(folder.path);
+    });
   };
-
-  const place = (f: Folder) => (
-    <>
-      <span className="dot" style={{ background: placeColor(folders.indexOf(f)) }} />
-      <span className="folder-path">{f.path}</span>
-      {!f.exists && <span className="crit-text">Not found</span>}
-      {f.exists
-        ? <Button className="link" onPress={() => reveal(f.path)}>Show</Button>
-        : <Button className="link" onPress={() => locate(f)}>Locate…</Button>}
-    </>
-  );
-  const songs = folders.find((f) => f.audio_default);
-  const videos = folders.find((f) => f.video_default);
-  const others = folders.filter((f) => !f.audio_default && !f.video_default);
+  const add = async () => {
+    const path = await pickFolder("Include songs from");
+    if (path) folderCall(() => api.addFolder(path));
+  };
+  const remove = () => {
+    if (!selected) return;
+    setPicked(null);
+    folderCall(() => api.removeFolder(selected.path));
+  };
 
   return (
     <>
-      <div className="sheet-head">
-        <Heading slot="title">Settings</Heading>
-        <Button className="btn" onPress={onClose}>Done</Button>
-      </div>
-      {!settings ? <div className="empty"><span className="spin" aria-hidden /></div> : (
-        <div className="settings">
-          <section>
-            <h3>Saving</h3>
-            {([["audio", "Songs", songs], ["video", "Videos", videos]] as const).map(([kind, label, f]) => (
-              <div key={kind} className={`folder-row${f && !f.exists ? " gone" : ""}`}>
-                <span className="row-label">{label}</span>
-                {f && place(f)}
-                <Button className="btn" onPress={() => change(kind)}>Change…</Button>
-              </div>
+      <Group title="Songs">
+        <Row label="Save to"><FolderPicker folder={songs} onChoose={() => choose("audio")} onLocate={locate} /></Row>
+        <SwitchRow label="Put each album in its own folder" on={settings.album_folders} onChange={(on) => save({ album_folders: on })} />
+        <Row label="File names"><NamePicker rule={settings.name_rule} sample={sample} onChange={(name_rule) => save({ name_rule })} /></Row>
+      </Group>
+      <Group title="Videos">
+        <Row label="Save to"><FolderPicker folder={videos} onChoose={() => choose("video")} onLocate={locate} /></Row>
+        <Row label="Quality">
+          <Choice label="Quality" value={settings.video_max_height} options={VIDEO_HEIGHTS}
+            onChange={(video_max_height) => save({ video_max_height })} />
+        </Row>
+      </Group>
+      <Group title="Also include songs from">
+        {others.length ? (
+          <ListBox aria-label="Also include songs from" className="folder-list" selectionMode="single"
+            selectedKeys={picked ? [picked] : []}
+            onSelectionChange={(keys) => { const [key] = [...(keys as Set<React.Key>)]; setPicked(key == null ? null : String(key)); }}>
+            {others.map((f) => (
+              <ListBoxItem key={f.path} id={f.path} textValue={f.name} className="folder-item">
+                {f.exists ? <span className="folder-ic">{FOLDER}</span> : <span className="ic warn">!</span>}
+                <span className={`grow${f.exists ? "" : " dim-text"}`} title={f.display}>{f.name}</span>
+                {!f.exists && <Button className="btn small" onPress={() => locate(f)}>Locate…</Button>}
+              </ListBoxItem>
             ))}
-            <Switch className="switch" isSelected={settings.album_folders} onChange={(on) => save({ album_folders: on })}>
-              <span className="track" />A folder for each Album
-            </Switch>
-            <div className="line">
-              <span className="row-label wide">Largest video size</span>
-              <Select aria-label="Largest video size" selectedKey={String(settings.video_max_height)}
-                onSelectionChange={(key) => key != null && save({ video_max_height: Number(key) })}>
-                <Button className="btn"><SelectValue /><span className="chev" aria-hidden>⌄</span></Button>
-                <Popover className="pop glass menu-pop" placement="bottom start" offset={4}>
-                  <ListBox className="suggest-list">
-                    {VIDEO_HEIGHTS.map(([height, label]) => (
-                      <ListBoxItem key={height} id={String(height)} textValue={label} className="mi">{label}</ListBoxItem>
-                    ))}
-                  </ListBox>
-                </Popover>
-              </Select>
-            </div>
-          </section>
-
-          <section>
-            <h3>Naming</h3>
-            <div className="line">
-              <span className="row-label wide">File name</span>
-              <RuleEditor rule={settings.name_rule} onChange={(name_rule) => save({ name_rule })} />
-            </div>
-          </section>
-
-          <section>
-            <h3>Library</h3>
-            <div className="line">
-              <h4>Other folders</h4>
-              <span className="grow" />
-              <Button className="btn" onPress={addFolder}>Add Folder…</Button>
-            </div>
-            <div className="folders">
-              {others.map((f) => (
-                <div key={f.path} className={`folder-row${f.exists ? "" : " gone"}`}>
-                  {place(f)}
-                  <Button className="link" onPress={() => folderCall(() => api.removeFolder(f.path))}>Remove</Button>
-                </div>
-              ))}
-            </div>
-          </section>
-
-          <section>
-            <h3>iBroadcast</h3>
-            <div className="line">
-              <span>{account === "connected" ? "Connected" : account === "needs_permission" ? "Needs permission" : "Not connected"}</span>
-              <span className="grow" />
-              {account !== "connected" && (
-                <Button className="btn primary" onPress={onConnect}>{account === "needs_permission" ? "Allow…" : "Connect…"}</Button>
-              )}
-              {account !== "not_connected" && (
-                <Button className="btn" onPress={async () => {
-                  try { onDisconnected(await api.disconnect()); onNotice("Disconnected from iBroadcast"); } catch (e) { onFail(e); }
-                }}>Disconnect</Button>
-              )}
-            </div>
-            <Switch className="switch" isSelected={settings.ibroadcast_upload} onChange={(on) => save({ ibroadcast_upload: on })}>
-              <span className="track" />Back up songs automatically
-            </Switch>
-            <Switch className="switch" isSelected={settings.ibroadcast_delete} onChange={(on) => save({ ibroadcast_delete: on })}>
-              <span className="track" />Delete from iBroadcast too
-            </Switch>
-          </section>
-
-          <section ref={youtube}>
-            <h3>Magpie</h3>
-            {login !== null && (
-              <Switch className="switch" isSelected={login} onChange={async (on) => { await setStartAtLogin(on); setLogin(on); }}>
-                <span className="track" />Open at login
-              </Switch>
-            )}
-            <div className="line">
-              <span>Stash buttons on YouTube</span>
-              <span className="grow" />
-              {settings.stash_buttons ? <span className="on-text"><span className="ic good">✓</span>On</span> : <>
-                <Button className="btn" onPress={() => openInBrowser("https://www.tampermonkey.net/")}>Get Tampermonkey</Button>
-                <Button className="btn primary" onPress={() => openInBrowser(`${SERVER}/magpie.user.js`)}>Add Stash Buttons</Button>
-              </>}
-            </div>
-          </section>
+          </ListBox>
+        ) : <div className="row"><span className="row-name dim-text">None</span></div>}
+        <div className="list-bar">
+          <Button className="list-btn" aria-label="Add a folder" onPress={add}>+</Button>
+          <Button className="list-btn" aria-label="Remove the selected folder" isDisabled={!selected} onPress={remove}>−</Button>
         </div>
-      )}
+      </Group>
     </>
   );
 }
 
-/** The name rule, as in the Stash form: fields and the text between them.
- * The last field can't be removed. */
+function FolderPicker({ folder, onChoose, onLocate }: { folder?: Folder; onChoose: () => void; onLocate: (f: Folder) => void }) {
+  const act = (key: React.Key) => {
+    if (key === "finder" && folder) reveal(folder.path);
+    else if (key === "locate" && folder) onLocate(folder);
+    else if (key === "choose") onChoose();
+  };
+  return (
+    <MenuTrigger>
+      <Button className="btn popup" aria-label={folder ? folder.name : "Choose a folder"}>
+        {folder && !folder.exists ? <span className="ic warn">!</span> : <span className="folder-ic">{FOLDER}</span>}
+        <span title={folder?.display}>{folder ? folder.name : "Choose…"}</span>
+        <span className="chev" aria-hidden>{CHEVRONS}</span>
+      </Button>
+      <Popover className="pop glass menu-pop" placement="bottom end" offset={4}>
+        <Menu className="where-menu" aria-label="Folder" onAction={act}>
+          {folder && (
+            <MenuItem id="current" className="mi" isDisabled>
+              <span className="ck">✓</span><span className="grow">{folder.name}</span>
+            </MenuItem>
+          )}
+          {folder && <Separator className="menu-sep" />}
+          {folder?.exists && <MenuItem id="finder" className="mi">Show in Finder</MenuItem>}
+          {folder && !folder.exists && <MenuItem id="locate" className="mi">Locate…</MenuItem>}
+          <MenuItem id="choose" className="mi">Choose Another Folder…</MenuItem>
+        </Menu>
+      </Popover>
+    </MenuTrigger>
+  );
+}
+
+function NamePicker({ rule, sample, onChange }: { rule: RulePart[]; sample: Sample; onChange: (rule: RulePart[]) => void }) {
+  const [custom, setCustom] = useState(false);
+  const preset = PRESETS.findIndex((p) => sameRule(p, rule));
+  const act = (key: React.Key) => {
+    if (key === "custom") setCustom(true);
+    else if (typeof key === "string" && key.startsWith("p")) onChange(PRESETS[Number(key.slice(1))]);
+  };
+  return (
+    <>
+      <MenuTrigger>
+        <Button className="btn popup"><span>{renderName(rule, sample)}</span><span className="chev" aria-hidden>{CHEVRONS}</span></Button>
+        <Popover className="pop glass menu-pop" placement="bottom end" offset={4}>
+          <Menu className="where-menu" aria-label="File names" onAction={act}>
+            {preset < 0 && (
+              <MenuItem id="mine" className="mi" isDisabled>
+                <span className="ck">✓</span><span className="grow">{renderName(rule, sample)}</span>
+              </MenuItem>
+            )}
+            {PRESETS.map((p, i) => (
+              <MenuItem key={i} id={`p${i}`} textValue={renderName(p, sample)} className="mi">
+                <span className="ck">{i === preset ? "✓" : ""}</span><span className="grow">{renderName(p, sample)}</span>
+              </MenuItem>
+            ))}
+            <Separator className="menu-sep" />
+            <MenuItem id="custom" className="mi"><span className="ck" /><span className="grow">Custom…</span></MenuItem>
+          </Menu>
+        </Popover>
+      </MenuTrigger>
+      <ModalOverlay isOpen={custom} onOpenChange={setCustom} isDismissable className="overlay">
+        <Modal className="sheet">
+          <Dialog className="sheet-dialog" aria-label="File names">
+            {({ close }) => (
+              <>
+                <Heading slot="title">{renderName(rule, sample)}</Heading>
+                <RuleEditor rule={rule} onChange={onChange} />
+                <div className="sheet-buttons"><Button className="btn primary" onPress={close}>Done</Button></div>
+              </>
+            )}
+          </Dialog>
+        </Modal>
+      </ModalOverlay>
+    </>
+  );
+}
+
+/** Fields and the text between them. The last field can't be removed. */
 function RuleEditor({ rule, onChange }: { rule: RulePart[]; onChange: (rule: RulePart[]) => void }) {
   const [fresh, setFresh] = useState<number | null>(null);
   const fields = rule.filter((part) => "field" in part).length;
@@ -220,8 +496,9 @@ function RuleEditor({ rule, onChange }: { rule: RulePart[]; onChange: (rule: Rul
             <TextPart value={part.text} focus={fresh === i}
               onCommit={(text) => { setFresh(null); onChange(text ? rule.map((p, j) => (j === i ? { text } : p)) : without(i)); }} />
           )}
-          <Button className="chip-x" aria-label="Remove" isDisabled={"field" in part && fields === 1}
-            onPress={() => onChange(without(i))}>✕</Button>
+          {!("field" in part && fields === 1) && (
+            <Button className="chip-x" aria-label="Remove" onPress={() => onChange(without(i))}>✕</Button>
+          )}
         </span>
       ))}
       <MenuTrigger>
@@ -249,6 +526,57 @@ function TextPart({ value, focus, onCommit }: { value: string; focus: boolean; o
       onChange={(e) => setText(e.currentTarget.value)}
       onBlur={() => { if (text !== value || !text) onCommit(text); }}
       onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); e.currentTarget.blur(); } }} />
+  );
+}
+
+// ---- iBroadcast ----
+
+function IBroadcastTab({ settings, ib, save, onConnect, onDisconnect }: {
+  settings: Settings; ib: IBroadcastState | null; save: (changes: Partial<Settings>) => void;
+  onConnect: () => void; onDisconnect: () => void;
+}) {
+  const [asking, setAsking] = useState(false);
+  const account = ib?.account ?? "not_connected";
+  if (account === "not_connected") {
+    return (
+      <Group>
+        <Row label="iBroadcast"><Button className="btn primary" onPress={onConnect}>Connect…</Button></Row>
+      </Group>
+    );
+  }
+  const deleting: DeleteChoice = settings.ibroadcast_delete ? settings.ibroadcast_delete_when : "keep";
+  return (
+    <>
+      <Group>
+        <Row label={account === "connected" ? "Connected" : "Magpie can't see your iBroadcast library"}>
+          {account === "needs_permission" && <Button className="btn primary" onPress={onConnect}>Allow Access…</Button>}
+          <Button className="btn" onPress={() => setAsking(true)}>Disconnect…</Button>
+        </Row>
+      </Group>
+      <Group>
+        <SwitchRow label="Upload new songs" on={settings.ibroadcast_upload} onChange={(on) => save({ ibroadcast_upload: on })} />
+        <Row label="When you delete a song">
+          <Choice label="When you delete a song" value={deleting} options={DELETE_CHOICES}
+            onChange={(choice) => save(choice === "keep" ? { ibroadcast_delete: false }
+              : { ibroadcast_delete: true, ibroadcast_delete_when: choice })} />
+        </Row>
+      </Group>
+      <ModalOverlay isOpen={asking} onOpenChange={setAsking} isDismissable className="overlay">
+        <Modal className="sheet alert">
+          <Dialog role="alertdialog" className="sheet-dialog">
+            {({ close }) => (
+              <>
+                <Heading slot="title">Disconnect from iBroadcast?</Heading>
+                <div className="sheet-buttons">
+                  <Button className="btn" autoFocus onPress={close}>Cancel</Button>
+                  <Button className="btn danger" onPress={() => { close(); onDisconnect(); }}>Disconnect</Button>
+                </div>
+              </>
+            )}
+          </Dialog>
+        </Modal>
+      </ModalOverlay>
+    </>
   );
 }
 

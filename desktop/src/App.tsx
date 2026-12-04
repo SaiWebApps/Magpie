@@ -5,16 +5,26 @@ import {
 } from "react-aria-components";
 import {
   api, ApiError, call, inTauri, openInBrowser, pickFolder, plural, reveal, ServerStarting, SOMETHING_WRONG,
-  type Account, type Details, type Folder, type IBroadcastState, type Job, type Library, type Song, type SyncView,
+  type Account, type Activity, type Details, type Folder, type IBroadcastState, type Job, type Library, type Queued,
+  type Song, type SyncView,
 } from "./api";
 import {
   applySearch, buildEntries, buildItems, compareItems, DEFAULT_SORT, formatLength, ISSUES, issuesOf,
   sameToken, SORT_KEYS, suggestionsFor, tokenLabel,
   type Entry, type Item, type Sort, type Token, type TokenField,
-} from "./items";
-import SettingsDialog, { placeColor } from "./Settings";
+} from "./libraryRows";
+import { placeColor } from "./Settings";
+import { ConnectSheet, useConnect } from "./Connect";
+import { FOLDER, GEAR } from "./icons";
 import ibIcon from "./assets/ibroadcast.png";
 import "../../stash_form.js";
+
+/** Settings is a window of its own. */
+async function openSettings(tab?: "library") {
+  if (!inTauri) { window.open("#settings", "_blank"); return; }
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("open_settings", { tab: tab ?? null });
+}
 
 declare global {
   // eslint-disable-next-line no-var
@@ -34,7 +44,7 @@ type Confirm = { title: string; list?: string[]; button: string; run: () => Prom
 type Field = "title" | "artist" | "album";
 type Editing = { key: string; focus: Field; start?: string; typed?: boolean; error?: string };
 type Draft = Details & { folder: string };
-type Step = { id: number } & ({ change: "details"; value: Details } | { change: "folder"; value: string });
+type Watch = "run" | "undo";
 
 // Nothing reads the OLD_ keys; they are cleared at start so they don't linger.
 const STACKS_KEY = "magpie.library.stacks";
@@ -57,12 +67,15 @@ const NOTE = <svg className="i" viewBox="0 0 16 16" fill="currentColor"><path d=
 const PLAY = <svg className="i" viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 2.8v10.4a.6.6 0 0 0 .9.5l8.1-5.2a.6.6 0 0 0 0-1L5.4 2.3a.6.6 0 0 0-.9.5z" /></svg>;
 const SEARCH = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6"><circle cx="7" cy="7" r="4.6" /><path d="m10.5 10.5 3.6 3.6" strokeLinecap="round" /></svg>;
 const PLUS = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M8 3v10M3 8h10" /></svg>;
-const GEAR = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"><path d="M6.12 3.47A4.9 4.9 0 0 1 6.90 3.23L7.08 1.46A6.6 6.6 0 0 1 8.92 1.46L9.10 3.23A4.9 4.9 0 0 1 9.88 3.47A4.9 4.9 0 0 1 10.60 3.84L11.97 2.73A6.6 6.6 0 0 1 13.27 4.03L12.16 5.40A4.9 4.9 0 0 1 12.53 6.12A4.9 4.9 0 0 1 12.77 6.90L14.54 7.08A6.6 6.6 0 0 1 14.54 8.92L12.77 9.10A4.9 4.9 0 0 1 12.53 9.88A4.9 4.9 0 0 1 12.16 10.60L13.27 11.97A6.6 6.6 0 0 1 11.97 13.27L10.60 12.16A4.9 4.9 0 0 1 9.88 12.53A4.9 4.9 0 0 1 9.10 12.77L8.92 14.54A6.6 6.6 0 0 1 7.08 14.54L6.90 12.77A4.9 4.9 0 0 1 6.12 12.53A4.9 4.9 0 0 1 5.40 12.16L4.03 13.27A6.6 6.6 0 0 1 2.73 11.97L3.84 10.60A4.9 4.9 0 0 1 3.47 9.88A4.9 4.9 0 0 1 3.23 9.10L1.46 8.92A6.6 6.6 0 0 1 1.46 7.08L3.23 6.90A4.9 4.9 0 0 1 3.47 6.12A4.9 4.9 0 0 1 3.84 5.40L2.73 4.03A6.6 6.6 0 0 1 4.03 2.73L5.40 3.84A4.9 4.9 0 0 1 6.12 3.47Z" /><circle cx="8" cy="8" r="2.1" /></svg>;
 const STACK = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"><path d="M8 2.2 14 5.2 8 8.2 2 5.2z" /><path d="M2 8.1 8 11.1 14 8.1M2 10.9 8 13.9 14 10.9" /></svg>;
-const FOLDER = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"><path d="M1.8 4.2c0-.6.5-1.1 1.1-1.1h3.2l1.5 1.6h5.5c.6 0 1.1.5 1.1 1.1v6.3c0 .6-.5 1.1-1.1 1.1H2.9c-.6 0-1.1-.5-1.1-1.1z" /></svg>;
 const PERSON = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4"><circle cx="8" cy="5.5" r="2.6" /><path d="M2.8 14c.6-2.8 2.8-4.4 5.2-4.4s4.6 1.6 5.2 4.4" strokeLinecap="round" /></svg>;
 const CLOCK = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"><circle cx="8" cy="8" r="6" /><path d="M8 4.6V8l2.4 1.6" /></svg>;
 const CHEVUP = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="m4 10 4-4 4 4" /></svg>;
+const TRAY = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M8 2v7.5M5 6.8 8 9.8l3-3" /><path d="M2 9.5v2.6c0 .7.5 1.2 1.2 1.2h9.6c.7 0 1.2-.5 1.2-1.2V9.5" /></svg>;
+const PENCIL = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round"><path d="M10.6 2.6 13.4 5.4 5.6 13.2 2.4 13.6 2.8 10.4z" /></svg>;
+const TRASH = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"><path d="M2.6 4.2h10.8M6.4 4.2V2.6h3.2v1.6M4 4.2l.7 9.2h6.6l.7-9.2" /></svg>;
+const SYNC = <svg className="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M13 6.2A5.2 5.2 0 0 0 3.3 5M3 9.8A5.2 5.2 0 0 0 12.7 11" /><path d="M3.1 2.6v2.6h2.6M12.9 13.4v-2.6h-2.6" /></svg>;
+const YT = <svg className="i yt" viewBox="0 0 16 16" aria-hidden><rect x="0.6" y="3.2" width="14.8" height="10.2" rx="3" fill="#ff0033" /><path d="M6.5 5.9v4.8l4.1-2.4z" fill="#fff" /></svg>;
 const FAV = <img className="fav" src={ibIcon} alt="" />;
 
 function breakAfter(text: string, mark: string) {
@@ -72,11 +85,15 @@ function breakAfter(text: string, mark: string) {
 
 const isStack = (key: string) => key.startsWith("stack:");
 
+const WORKING = ["queued", "running"];
+const isActive = (e: Activity) => WORKING.includes(e.state) || WORKING.includes(e.undo);
+
 export default function App() {
   const [folders, setFolders] = useState<Folder[]>([]);
   const [library, setLibrary] = useState<Library | null>(null);
   const [sync, setSync] = useState<SyncView | null>(null);
   const [jobs, setJobs] = useState<Job[]>([]);
+  const [activity, setActivity] = useState<Activity[]>([]);
   const [ib, setIb] = useState<IBroadcastState | null>(null);
   const [waves, setWaves] = useState<Record<string, string>>({});
   const [wavesPending, setWavesPending] = useState(0);
@@ -97,12 +114,12 @@ export default function App() {
 
   const [notice, setNotice] = useState<Notice | null>(null);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState<"top" | "youtube" | null>(null);
   const [stashOpen, setStashOpen] = useState(false);
-  const [connectOpen, setConnectOpen] = useState(false);
 
-  const undo = useRef<Step[][]>([]);
   const undoRef = useRef<() => void>(() => {});
+  const watched = useRef<Map<string, Watch>>(new Map());
+  const activeEntries = useRef<Set<string>>(new Set());
+  const announceRef = useRef<(entry: Activity, how: Watch) => void>(() => {});
   const searchRef = useRef<HTMLInputElement>(null);
   const gridRef = useRef<HTMLDivElement>(null);
   const activeJobs = useRef<Set<string>>(new Set());
@@ -174,16 +191,46 @@ export default function App() {
     } catch (e) { waitForServer(e); }
   }, [refresh]);
 
-  useEffect(() => { loadLibrary().then(() => { loadSync(); loadJobs(); loadWaves(); }); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { loadLibrary().then(() => { loadSync(); loadJobs(); loadWaves(); loadActivity(); }); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // An entry this window started is announced once it finishes; the list
+  // reloads whenever any entry finishes, wherever it was started.
+  const loadActivity = useCallback(async () => {
+    try {
+      const { entries } = await api.activity();
+      const settled = (e: Activity, how: Watch) => {
+        const state = how === "undo" ? e.undo : e.state;
+        return state === "done" || state === "failed";
+      };
+      const active = new Set(entries.filter((e) => e.kind !== "download" && isActive(e)).map((e) => e.id));
+      const finished = [...activeEntries.current].some((id) => !active.has(id));
+      activeEntries.current = active;
+      for (const e of entries) {
+        const how = watched.current.get(e.id);
+        if (how && settled(e, how)) {
+          watched.current.delete(e.id);
+          announceRef.current(e, how);
+        }
+      }
+      if (changed("activity", entries)) setActivity(entries);
+      if (finished) refresh();
+    } catch (e) { waitForServer(e); }
+  }, [refresh]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const activityRunning = activity.some(isActive);
+  useEffect(() => {
+    const timer = setInterval(loadActivity, activityRunning || watched.current.size ? 1000 : 5000);
+    return () => clearInterval(timer);
+  }, [loadActivity, activityRunning]);
+
+  // What changes in the Settings window shows here at once.
   useEffect(() => {
     if (!inTauri) return;
     let stop: (() => void) | undefined;
-    import("@tauri-apps/api/event").then(({ listen }) =>
-      listen<string>("show", (e) => setSettingsOpen(e.payload === "youtube" ? "youtube" : "top")))
+    import("@tauri-apps/api/event").then(({ listen }) => listen("settings-changed", () => { refresh(); }))
       .then((unlisten) => { stop = unlisten; });
     return () => stop?.();
-  }, []);
+  }, [refresh]);
 
   const songs = library?.songs ?? [];
   const working = songs.some((s) => ["uploading", "sending", "deleting"].includes(s.ib_state)) || pending.size > 0;
@@ -213,10 +260,10 @@ export default function App() {
   // ---- failures ----
 
   const fixFor = useCallback((action: string, retry?: () => void): Act[] => {
-    if (action === "connect_ibroadcast") return [{ label: account === "needs_permission" ? "Allow…" : "Connect…", run: () => connect(), primary: true }];
+    if (action === "connect_ibroadcast") return [{ label: account === "needs_permission" ? "Allow Access…" : "Connect…", run: () => connect(), primary: true }];
     if (action === "retry" && retry) return [{ label: "Try Again", run: retry, primary: true }];
     if (action === "refresh") return [{ label: "Refresh", run: () => refresh() }];
-    if (action === "choose_folder") return [{ label: "Settings…", run: () => setSettingsOpen("top") }];
+    if (action === "choose_folder") return [{ label: "Settings…", run: () => openSettings("library") }];
     return [];
   }, [account]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -228,35 +275,23 @@ export default function App() {
 
   // ---- iBroadcast connection ----
 
-  const connect = useCallback(async () => {
-    setConnectOpen(true);
-    try {
-      const state = await api.connect();
-      setIb(state);
-      if (state.url) await openInBrowser(state.url);
-    } catch (e) { fail(e); }
-  }, [fail]);
-
-  useEffect(() => {
-    if (!connectOpen) return;
-    const timer = setInterval(async () => {
-      try {
-        const state = await api.ibroadcast();
-        setIb(state);
-        if (state.account === "connected" && !state.connecting) {
-          setConnectOpen(false);
-          setNotice({ text: "Connected to iBroadcast", tone: "info" });
-          refresh();
-        }
-      } catch (e) { fail(e); }
-    }, 2000);
-    return () => clearInterval(timer);
-  }, [connectOpen, fail, refresh]);
+  const onConnected = useCallback(() => {
+    setNotice({ text: "Connected to iBroadcast", tone: "info" });
+    refresh();
+  }, [refresh]);
+  const { connect, open: connectOpen, setOpen: setConnectOpen } = useConnect(setIb, onConnected, fail);
 
   // ---- records ----
 
-  const items = useMemo(() => buildItems(songs, sync, jobs, folders, account, pending),
-    [songs, sync, jobs, folders, account, pending]);
+  // A record an unfinished activity entry touches shows as busy.
+  const pendingAll = useMemo(() => {
+    const all = new Map(pending);
+    for (const e of activity) if (e.kind !== "download" && isActive(e)) e.keys.forEach((k) => all.set(k, "busy"));
+    return all;
+  }, [pending, activity]);
+
+  const items = useMemo(() => buildItems(songs, sync, jobs, folders, account, pendingAll),
+    [songs, sync, jobs, folders, account, pendingAll]);
   const byKey = useMemo(() => new Map(items.map((i) => [i.key, i])), [items]);
 
   const counted = (values: string[]) => {
@@ -287,24 +322,61 @@ export default function App() {
     return n;
   });
 
-  const apply = useCallback(async (action: string, keys: string[]) => {
+  const trackNames = (keys: string[]) =>
+    Object.fromEntries(keys.filter((k) => k[0] === "t").map((k) => [k.slice(1), byKey.get(k)?.name ?? ""]));
+
+  const watch = (id: string, how: Watch = "run") => { watched.current.set(id, how); loadActivity(); };
+
+  const retryEntry = useCallback(async (id: string) => {
+    try { await api.retry(id); watch(id); } catch (e) { fail(e); }
+  }, [fail]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const undoEntry = useCallback(async (id?: string) => {
+    try {
+      const entry = await api.undo(id);
+      watch(entry.id, "undo");
+    } catch (e) {
+      if (!id && e instanceof ApiError && e.action === "none") return;    // ⌘Z with nothing to undo
+      fail(e);
+    }
+  }, [fail]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const undoAct = (id: string): Act => ({ label: "Undo", run: () => undoEntry(id) });
+
+  const announce = (e: Activity, how: Watch) => {
+    const failed = (how === "undo" ? e.undo : e.state) === "failed";
+    if (failed) {
+      const retry = () => retryEntry(e.id);
+      const fixes = fixFor(e.action, retry);
+      const acts = fixes.length || e.action === "none" ? fixes : [{ label: "Try Again", run: retry, primary: true }];
+      setNotice({ tone: "error", text: e.error || SOMETHING_WRONG,
+        actions: [...acts, ...(how === "run" && e.undo === "ready" ? [undoAct(e.id)] : [])] });
+      return;
+    }
+    if (how === "undo") { setNotice({ tone: "info", text: e.kind === "delete" ? "Put Back" : "Saved" }); return; }
+    const undoable = e.undo === "ready" ? [undoAct(e.id)] : [];
+    if (e.kind === "delete") {
+      setNotice({ tone: "info", text: e.total === 1 ? "Deleted" : `Deleted ${plural(e.total, "item")}`, actions: undoable });
+      setSelected(new Set());
+    } else if (e.kind === "move") {
+      setNotice({ tone: "info", text: "Moved", actions: undoable });
+    } else if (e.kind === "edit") {
+      setNotice({ tone: "info", text: "Saved", actions: undoable });
+    }
+  };
+  announceRef.current = announce;
+
+  const queue = useCallback(async (work: Queued, retry: () => void) => {
+    try { watch((await api.queue(work)).id); } catch (e) { fail(e, retry); }
+  }, [fail]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const apply = useCallback((action: string, keys: string[]) => {
     if (!keys.length) return;
     const ids = keys.map((k) => Number(k.slice(1)));
-    busy(keys, true);
-    try {
-      const { results } = await api.apply(action, ids);
-      const bad = Object.values(results).filter((r) => r.ok === false || r.deleted === false);
-      if (bad.length) {
-        const first = bad[0];
-        setNotice({ tone: "warn", text: first.error || SOMETHING_WRONG, actions: fixFor(first.action ?? "retry", () => apply(action, keys)) });
-      }
-    } catch (e) {
-      fail(e, () => apply(action, keys));
-    } finally {
-      busy(keys, false);
-      await refresh();
-    }
-  }, [fail, fixFor, refresh]);
+    const again = () => apply(action, keys);
+    if (action === "delete") queue({ kind: "delete", ids, tracks: [] }, again);
+    else queue({ kind: "sync", action, ids, track_names: trackNames(keys) }, again);
+  }, [queue, byKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const reportSaved = useCallback((before: Song, after: Song, toIbroadcast: boolean, actions: Act[]) => {
     if (toIbroadcast && before.pair_state === "paired" && after.ib_state !== "synced") {
@@ -326,101 +398,50 @@ export default function App() {
     const wantDetails = details.title !== song.title || details.artist !== song.artist || details.album !== song.album;
     const wantFolder = !!draft.folder && draft.folder !== item.dir;
     if (!wantDetails && !wantFolder) return;
-    const steps: Step[] = [];
-    let after = song;
     busy([item.key], true);
     try {
-      if (wantDetails) {
-        const r = await api.edit(song.id, details);
-        steps.push({ change: "details", id: song.id, value: r.previous });
-        after = r.song;
-      }
-      if (wantFolder) {
-        const r = await api.move(song.id, draft.folder);
-        steps.push({ change: "folder", id: song.id, value: r.previous_folder });
-        after = r.song;
-      }
-      undo.current.push(steps);
-      reportSaved(song, after, wantDetails, [{ label: "Undo", run: () => undoRef.current() }]);
-    } catch (e) {
-      if (steps.length) undo.current.push(steps);
-      if (e instanceof ApiError && e.action === "edit_again") {
-        setEditing({ key: item.key, focus: "title", start: details.title, error: e.message });
+      const entry = await api.queue({ kind: "edit", id: song.id, ...(wantDetails ? details : {}),
+        ...(wantFolder ? { folder: draft.folder } : {}) }, true);
+      const after = entry.results[`s${song.id}`]?.song ?? song;
+      if (entry.state === "failed" && entry.action === "edit_again") {
+        setEditing({ key: item.key, focus: "title", start: details.title, error: entry.error });
+      } else if (entry.state === "failed") {
+        announce(entry, "run");
+      } else if (entry.state === "done") {
+        reportSaved(song, after, wantDetails, entry.undo === "ready" ? [undoAct(entry.id)] : []);
       } else {
-        fail(e, () => saveRecord(item, draft));
+        watch(entry.id);
       }
+    } catch (e) {
+      fail(e, () => saveRecord(item, draft));
     } finally {
       busy([item.key], false);
       await refresh();
     }
-  }, [fail, refresh, reportSaved]);
+  }, [fail, refresh, reportSaved]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const undoLast = useCallback(async () => {
-    const steps = undo.current.pop();
-    if (!steps?.length) return;
-    const keys = [...new Set(steps.map((st) => `s${st.id}`))];
-    busy(keys, true);
-    try {
-      for (const step of [...steps].reverse()) {
-        if (step.change === "details") await api.edit(step.id, step.value);
-        else await api.move(step.id, step.value);
-      }
-      setNotice({ tone: "info", text: "Saved" });
-    } catch (e) {
-      fail(e);
-    } finally {
-      busy(keys, false);
-      await refresh();
-    }
-  }, [fail, refresh]);
-
-  const moveSongs = useCallback(async (list: Item[], folder: string) => {
+  const moveSongs = useCallback((list: Item[], folder: string) => {
     const movable = list.filter((i) => i.song && !i.song.missing && i.dir !== folder);
     if (!movable.length) return;
-    const keys = movable.map((i) => i.key);
-    const steps: Step[] = [];
-    busy(keys, true);
-    try {
-      for (const item of movable) {
-        const r = await api.move(item.song!.id, folder);
-        steps.push({ change: "folder", id: item.song!.id, value: r.previous_folder });
-      }
-      undo.current.push(steps);
-      setNotice({ tone: "info", text: "Moved", actions: [{ label: "Undo", run: () => undoRef.current() }] });
-    } catch (e) {
-      if (steps.length) undo.current.push(steps);
-      fail(e, () => moveSongs(list, folder));
-    } finally {
-      busy(keys, false);
-      await refresh();
-    }
-  }, [fail, refresh]);
-  undoRef.current = undoLast;
+    queue({ kind: "move", ids: movable.map((i) => i.song!.id), folder }, () => moveSongs(list, folder));
+  }, [queue]);
+  undoRef.current = () => undoEntry();
 
   const runDelete = useCallback(async (keys: string[]) => {
-    const local = keys.filter((k) => k[0] === "s").map((k) => Number(k.slice(1)));
-    const remote = keys.filter((k) => k[0] === "t").map((k) => Number(k.slice(1)));
+    const ids = keys.filter((k) => k[0] === "s").map((k) => Number(k.slice(1)));
+    const tracks = keys.filter((k) => k[0] === "t").map((k) => Number(k.slice(1)));
     busy(keys, true);
     try {
-      const results = {
-        ...(local.length ? (await api.remove(local)).results : {}),
-        ...(remote.length ? (await api.apply("delete_remote", remote)).results : {}),
-      };
-      const failed = Object.values(results).filter((r) => !r.deleted);
-      if (failed.length) {
-        setNotice({ tone: "error", text: failed[0].error || "iBroadcast didn't delete it",
-          actions: failed[0].action === "connect_ibroadcast" ? fixFor("connect_ibroadcast") : [{ label: "Try Again", run: () => runDelete(keys), primary: true }] });
-      } else {
-        setNotice({ tone: "info", text: keys.length === 1 ? "Deleted" : `Deleted ${plural(keys.length, "item")}` });
-        setSelected(new Set());
-      }
+      const entry = await api.queue({ kind: "delete", ids, tracks, track_names: trackNames(keys) }, true);
+      if (entry.state === "done" || entry.state === "failed") announce(entry, "run");
+      else watch(entry.id);
     } catch (e) {
       fail(e, () => runDelete(keys));
     } finally {
       busy(keys, false);
       await refresh();
     }
-  }, [fail, fixFor, refresh]);
+  }, [fail, refresh, byKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const askDelete = useCallback((keys: string[]) => {
     const chosen = keys.map((k) => byKey.get(k)).filter((i): i is Item => !!i && (!!i.song || !!i.remote));
@@ -490,6 +511,9 @@ export default function App() {
     backUp: (list) => apply("upload", list.map((i) => i.key)),
     connect,
     reveal: (path) => { reveal(path); },
+    copy: (text) => {
+      navigator.clipboard.writeText(text).catch(() => setNotice({ tone: "error", text: "Magpie couldn't copy the link." }));
+    },
     folders,
     targets: (item) => {
       const keys = selectedRef.current;
@@ -597,11 +621,10 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
       const typing = target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable;
-      const modal = !!settingsOpen || stashOpen || !!confirm || connectOpen;
+      const modal = stashOpen || !!confirm || connectOpen;
       if (e.metaKey) {
         if (e.key === "f") { e.preventDefault(); searchRef.current?.focus(); }
         else if (e.key === "n") { e.preventDefault(); setStashOpen(true); }
-        else if (e.key === ",") { e.preventDefault(); setSettingsOpen("top"); }
         else if (e.key === "z" && !typing) { e.preventDefault(); undoRef.current(); }
         else if (e.key === "Backspace" && !typing) { e.preventDefault(); askDelete(selectedKeys); }
         else if (e.key === "a" && !typing && !modal) { e.preventDefault(); setSelected(new Set(displayKeys.filter((k) => !isStack(k)))); }
@@ -626,7 +649,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [settingsOpen, stashOpen, confirm, connectOpen, editing, cursor, selectedKeys, displayKeys, step, startEdit, toggleStack, askDelete]);
+  }, [stashOpen, confirm, connectOpen, editing, cursor, selectedKeys, displayKeys, step, startEdit, toggleStack, askDelete]);
 
   // ---- hold to delete ----
 
@@ -842,7 +865,8 @@ export default function App() {
         <div className="cap glass">
           <Button className={`ib${stacksOn ? " on" : ""}`} aria-label="Album Stacks" aria-pressed={stacksOn}
             onPress={() => setStacksOn((on) => !on)}>{STACK}</Button>
-          <Button className="ib" aria-label="Settings" onPress={() => setSettingsOpen("top")}>{GEAR}</Button>
+          <ActivityButton entries={activity} fixFor={fixFor} onUndo={undoEntry} onRetry={retryEntry} onRetryJob={retryJob} />
+          <Button className="ib" aria-label="Settings" onPress={() => openSettings()}>{GEAR}</Button>
         </div>
       </header>
 
@@ -881,36 +905,7 @@ export default function App() {
         </div>
       )}
 
-      {settingsOpen && (
-        <SettingsDialog open section={settingsOpen} onClose={() => setSettingsOpen(null)} account={account}
-          folders={folders} onFolders={(f) => { setFolders(f); setTimeout(loadLibrary, 1500); }}
-          onConnect={connect} onDisconnected={(state) => { setIb(state); refresh(); }}
-          onFail={fail} onNotice={(t) => setNotice({ text: t, tone: "info" })} />
-      )}
-
-      <ModalOverlay isOpen={connectOpen} onOpenChange={setConnectOpen} isDismissable className="overlay">
-        <Modal className="sheet alert">
-          <Dialog className="sheet-dialog" aria-label="Connect iBroadcast">
-            {({ close }) => (
-              <>
-                <Heading slot="title">Approve Magpie in iBroadcast</Heading>
-                {ib?.message && !ib.connecting ? <p>{ib.message}</p> : (
-                  <>
-                    {ib?.code && <p>Code: <b className="code-text">{ib.code}</b></p>}
-                    <p className="muted"><span className="spin" aria-hidden /> Waiting…</p>
-                  </>
-                )}
-                <div className="sheet-buttons">
-                  <Button className="btn" onPress={close}>Cancel</Button>
-                  {ib?.message && !ib.connecting
-                    ? <Button className="btn primary" onPress={connect}>Try Again</Button>
-                    : <Button className="btn primary" isDisabled={!ib?.url} onPress={() => ib?.url && openInBrowser(ib.url)}>Open Page</Button>}
-                </div>
-              </>
-            )}
-          </Dialog>
-        </Modal>
-      </ModalOverlay>
+      <ConnectSheet open={connectOpen} ib={ib} onOpenChange={setConnectOpen} onRetry={connect} />
 
       <ModalOverlay isOpen={!!confirm} onOpenChange={(open) => !open && setConfirm(null)} isDismissable className="overlay">
         <Modal className="sheet alert">
@@ -1112,6 +1107,7 @@ type Actions = {
   backUp: (items: Item[]) => void;
   connect: () => void;
   reveal: (path: string) => void;
+  copy: (text: string) => void;
   folders: Folder[];
   targets: (item: Item) => Item[];
   moveTo: (items: Item[], folder: string | null) => void;
@@ -1158,6 +1154,7 @@ const RecordCard = memo(function RecordCard({ item, selected, cursor, vanishing,
       </div>
       <div className="foot">
         <div className="where"><MacStatus item={item} act={act} /></div>
+        {item.song?.source_url && <div className="where"><YouTubeMenu url={item.song.source_url} act={act} /></div>}
         <div className="state">
           <IbStatus item={item} account={account} act={act} />
           <span className="len">{item.lengthText ?? formatLength(item.length)}</span>
@@ -1406,6 +1403,100 @@ function LocationMenu({ dir, color, reveal: shown, targets, act }: {
   );
 }
 
+function YouTubeMenu({ url, act }: { url: string; act: Actions }) {
+  const choose = (key: React.Key) => (key === "open" ? openInBrowser(url) : act.copy(url));
+  return (
+    <MenuTrigger>
+      <Button className="where-btn yt-btn" aria-label="YouTube">
+        <span className="fold">{YT}</span>
+        <span className="chev" aria-hidden>⌄</span>
+      </Button>
+      <Popover className="pop glass where-pop" placement="bottom start" offset={6}>
+        <Menu className="where-menu" aria-label="YouTube" onAction={choose}>
+          <MenuItem id="open" className="mi">Open on YouTube</MenuItem>
+          <MenuItem id="copy" className="mi">Copy Link</MenuItem>
+        </Menu>
+      </Popover>
+    </MenuTrigger>
+  );
+}
+
+// ---- the activity list ----
+
+const KIND_ICONS: Record<Activity["kind"], React.ReactNode> = { download: TRAY, move: FOLDER, delete: TRASH, edit: PENCIL, sync: SYNC };
+const VERBS: Record<string, [string, string]> = {
+  move: ["Moving", "Moved"], delete: ["Deleting", "Deleted"], edit: ["Saving", "Saved"], send: ["Sending", "Sent"],
+  upload: ["Backing up", "Backed up"], use_ibroadcast: ["Updating", "Updated"], download: ["Downloading", "Downloaded"],
+};
+
+function entryLabel(e: Activity): string {
+  if (e.total <= 1 || e.kind === "download") return e.names[0] || plural(1, "song");
+  const [doing, did] = VERBS[e.kind === "sync" ? e.sync_action : e.kind] ?? ["", ""];
+  const noun = e.kind === "delete" && e.keys.some((k) => k[0] === "t") ? "item" : "song";
+  return `${isActive(e) ? doing : did} ${plural(e.total, noun)}`;
+}
+
+function entryProgress(e: Activity): { text: string; pct: number | null } {
+  if (e.kind === "download") {
+    const m = e.job?.message;
+    if (m?.phase === "downloading") return { text: `${Math.round(m.percent ?? 0)}%`, pct: m.percent ?? 0 };
+    if (m?.phase === "playlist_item" && m.total) return { text: `${m.current ?? 0}/${m.total}`, pct: ((m.current ?? 0) / m.total) * 100 };
+    return { text: "", pct: null };
+  }
+  if (e.total > 1) return { text: `${e.done}/${e.total}`, pct: (e.done / e.total) * 100 };
+  return { text: "", pct: null };
+}
+
+type EntryActions = {
+  fixFor: (action: string, retry?: () => void) => Act[];
+  onUndo: (id: string) => void;
+  onRetry: (id: string) => void;
+  onRetryJob: (job: Job) => void;
+};
+
+function ActivityRow({ e, fixFor, onUndo, onRetry, onRetryJob }: EntryActions & { e: Activity }) {
+  const undoing = WORKING.includes(e.undo);
+  const failed = e.state === "failed" || e.undo === "failed";
+  const running = !failed && isActive(e);
+  const undone = e.undo === "done";
+  const retry = () => (e.kind === "download" && e.job ? onRetryJob(e.job) : onRetry(e.id));
+  const fixes = failed ? fixFor(e.action, retry) : [];
+  const fix = !failed || fixes.length || e.action === "none" ? fixes : [{ label: "Try Again", run: retry }];
+  const progress = running ? entryProgress(e) : null;
+  const icon = failed ? <span className="ic crit">✕</span>
+    : e.state === "done" && !undone && e.undo !== "ready" ? <span className="ic good">✓</span>
+    : KIND_ICONS[e.kind];
+  return (
+    <div className={`act-row${undone ? " undone" : ""}`}>
+      <div className="act-line">
+        <span className="act-ic">{icon}</span>
+        <span className="act-name">{breakAfter(entryLabel(e), "_")}</span>
+        {running && (e.state === "queued" && !undoing ? <span className="act-state">Waiting</span>
+          : progress?.text ? <span className="act-state">{progress.text}</span> : <span className="spin" aria-hidden />)}
+        {fix.map((a) => <Button key={a.label} className="act" onPress={a.run}>{a.label}</Button>)}
+        {!running && e.undo === "ready" && <Button className="act" onPress={() => onUndo(e.id)}>Undo</Button>}
+      </div>
+      {progress?.pct != null && <div className="bar"><span style={{ width: `${progress.pct}%` }} /></div>}
+      {failed && e.error && <p className="act-error">{e.error}</p>}
+    </div>
+  );
+}
+
+function ActivityButton({ entries, ...actions }: EntryActions & { entries: Activity[] }) {
+  const running = entries.some(isActive);
+  return (
+    <DialogTrigger>
+      <Button className="ib" aria-label="Activity">{running ? <span className="spin" aria-hidden /> : TRAY}</Button>
+      <Popover className="pop glass activity-pop" placement="bottom end" offset={8}>
+        <Dialog className="detail-dialog" aria-label="Activity">
+          {entries.length ? entries.map((e) => <ActivityRow key={e.id} e={e} {...actions} />)
+            : <div className="act-empty">{TRAY}</div>}
+        </Dialog>
+      </Popover>
+    </DialogTrigger>
+  );
+}
+
 function IbStatus({ item, account, act }: { item: Item; account: Account; act: Actions }) {
   const c = item.ib;
   if (c.k === "none") return null;
@@ -1437,7 +1528,7 @@ function IbStatus({ item, account, act }: { item: Item; account: Account; act: A
   const failed = c.k === "failed";
   const message = c.message;
   const action = failed ? c.action : "none";
-  const fix = action === "connect_ibroadcast" ? { label: account === "needs_permission" ? "Allow…" : "Connect…", run: act.connect }
+  const fix = action === "connect_ibroadcast" ? { label: account === "needs_permission" ? "Allow Access…" : "Connect…", run: act.connect }
     : action === "send" || (action === "retry" && item.song?.pair_state === "paired" && !item.song.missing) ? { label: "Send Again", run: () => act.ib(item, "send") }
     : action === "retry" && item.song?.missing ? { label: "Delete Again", run: () => act.ib(item, "delete") }
     : action === "upload" || action === "retry" ? { label: "Back Up", run: () => act.ib(item, "upload") }

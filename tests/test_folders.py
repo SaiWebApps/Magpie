@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Library folders: the list, the two defaults, and a stash that picks its folder.
 
-Each test runs the real server (tests/serve_fake.py) with all state in a
+Each test runs the real server (tests/isolated_server.py) with all state in a
 temporary MAGPIE_HOME, so the user's own config.json is never read or written.
 """
 
@@ -9,7 +9,7 @@ import json
 import unittest
 from pathlib import Path
 
-from test_jobs import ServerTestCase
+from test_jobs import TINY_PLAYLIST, ZOO, ServerTestCase
 
 
 class FolderTests(ServerTestCase):
@@ -42,7 +42,7 @@ class FolderTests(ServerTestCase):
         self.assertEqual(first.call("POST", "/folders", {"path": str(other)})[0], 200)
         for name in ("Mix", "Mix2"):
             _, job = first.call("POST", "/jobs", {
-                "url": "https://www.youtube.com/playlist?list=PL" + name, "name": name,
+                "url": TINY_PLAYLIST, "name": name,
                 "format": "mp3", "playlist": True, "folder": str(other)})
             done = first.stream("GET", f"/jobs/{job['id']}/events")[-1]
             self.assertTrue(done["ok"], done)
@@ -96,7 +96,7 @@ class FolderTests(ServerTestCase):
     def test_stash_to_a_missing_folder_is_refused(self):
         server = self.start()
         stray = self.tmp / "stray"
-        status, body = self.create(server, "nope", "Nope", folder=str(stray))
+        status, body = self.create(server, ZOO, "Nope", folder=str(stray))
         self.assertEqual(status, 400)
         self.assertEqual(body["action"], "pick_folder")
         self.assertFalse(stray.exists())
@@ -105,7 +105,7 @@ class FolderTests(ServerTestCase):
     def test_mp3_stash_into_the_video_folder(self):
         server = self.start()
         video = self.tmp / "video"
-        _, job = self.create(server, "tovideo", "ToVideo", folder=str(video))
+        _, job = self.create(server, ZOO, "ToVideo", folder=str(video))
         self.assertEqual(job["folder"], str(video))
         done = server.stream("GET", f"/jobs/{job['id']}/events")[-1]
         self.assertTrue(done["ok"], done)
@@ -117,7 +117,3 @@ class FolderTests(ServerTestCase):
         server = self.start()
         self.assertEqual(server.call("GET", "/folders", auth=False)[0], 401)
         self.assertEqual(server.call("POST", "/folders", {"path": "/tmp"}, auth=False)[0], 401)
-
-
-if __name__ == "__main__":
-    unittest.main()

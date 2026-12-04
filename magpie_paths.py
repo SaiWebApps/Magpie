@@ -118,6 +118,10 @@ class Dirs:
         return self.data / "jobs.sqlite3"
 
     @property
+    def activity_db(self):
+        return self.data / "activity.sqlite3"
+
+    @property
     def ibroadcast_token(self):
         return self.data / "ibroadcast-token.json"
 

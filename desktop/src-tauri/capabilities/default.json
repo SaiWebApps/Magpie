@@ -1,12 +1,17 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "What the Magpie window may do: pick folders, show files in Finder, open iBroadcast's approval page, remember its size.",
+  "description": "What Magpie's windows may do: pick folders, show files in Finder, open iBroadcast's approval page, remember the library window's size, and size, title and show the Settings window.",
   "windows": [
-    "main"
+    "main",
+    "settings"
   ],
   "permissions": [
     "core:default",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
+    "core:window:allow-set-title",
+    "core:window:allow-set-size",
     "dialog:allow-open",
     "opener:allow-reveal-item-in-dir",
     "window-state:default",
@@ -16,6 +21,9 @@
       "allow": [
         {
           "url": "https://*"
+        },
+        {
+          "url": "http://127.0.0.1:7865/*"
         }
       ]
     }

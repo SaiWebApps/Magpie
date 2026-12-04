@@ -441,13 +441,30 @@ def create_album(name, artist_id, token):
     return int(reply["album_id"])
 
 
-def delete_tracks(track_ids, token):
-    """Delete tracks for good: trash them, then empty the trash of exactly
-    those ids. Without the ids, empty_trash removes nothing."""
+def trash_tracks(track_ids, token):
+    """Move tracks to iBroadcast's trash, where restore_tracks can bring them
+    back with their plays and playlists."""
     ids = [int(t) for t in track_ids]
     if ids:
         api("trash", token, tracks=ids)
+
+
+def restore_tracks(track_ids, token):
+    ids = [int(t) for t in track_ids]
+    if ids:
+        api("restore", token, tracks=ids)
+
+
+def empty_trash(track_ids, token):
+    """Without the ids, empty_trash removes nothing."""
+    ids = [int(t) for t in track_ids]
+    if ids:
         api("empty_trash", token, tracks=ids)
+
+
+def delete_tracks(track_ids, token):
+    trash_tracks(track_ids, token)
+    empty_trash(track_ids, token)
 
 
 def library_lastmodified(token):
@@ -526,10 +543,23 @@ def record_sent(digests):
     merged = load_sent()
     now = time.time()
     merged.update({d: now for d in digests})
+    _write_sent(merged)
+
+
+def forget_sent(digests):
+    """A file whose track was deleted is no longer on its way to iBroadcast,
+    so sending it again must not wait for the deleted copy."""
+    sent = load_sent()
+    kept = {d: when for d, when in sent.items() if d not in set(digests)}
+    if len(kept) != len(sent):
+        _write_sent(kept)
+
+
+def _write_sent(sent):
     try:
         SENT_PATH.parent.mkdir(parents=True, exist_ok=True)
         with open(SENT_PATH, "w") as f:
-            json.dump(merged, f, sort_keys=True)
+            json.dump(sent, f, sort_keys=True)
     except OSError:
         pass
 
@@ -556,67 +586,72 @@ def record_uploaded_names(names):
         pass
 
 
-def _listed_tracks(token):
-    """{(title, size)} for every library track not in the trash."""
+def _listed(token):
+    """(track id, title, size) of every library track not in the trash."""
     tracks = fetch_library(token).get("tracks", {})
     # The tracks map also holds nested sub-maps; only integer indexes are
     # fields of the row itself.
     fields = {name: index for name, index in tracks.get("map", {}).items()
               if isinstance(index, int)}
-    listed = set()
-    for key, values in tracks.items():
-        if key == "map":
-            continue
-        row = {name: values[index] for name, index in fields.items() if index < len(values)}
-        if not row.get("trashed"):
-            listed.add(((row.get("title") or "").strip(), row.get("size")))
-    return listed
-
-
-def in_library(files, token):
-    """The paths in files ({path: md5}) that iBroadcast lists in the library.
-
-    A file counts when its MD5 is in the checksum index, or when a library
-    track has its title and exact byte size (iBroadcast's size is the uploaded
-    byte count). The library lists a new upload minutes before the checksum
-    index does, so the index alone would keep the button waiting."""
-    md5s = library_md5s(token)
-    found = {p for p, digest in files.items() if digest in md5s}
-    rest = [p for p in files if p not in found]
-    if rest:
-        listed = _listed_tracks(token)
-        found |= {p for p in rest if (Path(p).stem, Path(p).stat().st_size) in listed}
-    return found
-
-
-def listed_track_ids(paths, token):
-    """{path: track id} for the paths whose title and exact size a library
-    track has. The checksum index has no ids, so this is how a confirmed
-    upload learns which track it became."""
-    tracks = fetch_library(token).get("tracks", {})
-    fields = {name: index for name, index in tracks.get("map", {}).items()
-              if isinstance(index, int)}
-    ids = {}
+    rows = []
     for key, values in sorted(tracks.items(), key=lambda kv: str(kv[0])):
         if key == "map" or not str(key).isdigit():
             continue
         row = {name: values[index] for name, index in fields.items() if index < len(values)}
         if not row.get("trashed"):
-            ids.setdefault(((row.get("title") or "").strip(), row.get("size")), int(key))
+            rows.append((int(key), (row.get("title") or "").strip(), row.get("size")))
+    return rows
+
+
+def _track_for(path, digest, rows, md5s):
+    """The library track that is this file: the one with its title and exact
+    byte size (iBroadcast's size is the uploaded byte count), or, when the
+    checksum list has the file, the only track of its exact size. The checksum
+    list alone never counts: it still holds files whose tracks were deleted."""
+    path = Path(path)
+    size = path.stat().st_size
+    for tid, title, listed_size in rows:
+        if title == path.stem and listed_size == size:
+            return tid
+    if md5s is not None and digest in md5s:
+        same_size = [tid for tid, _, listed_size in rows if listed_size == size]
+        if len(same_size) == 1:
+            return same_size[0]
+    return None
+
+
+def in_library(files, token):
+    """The paths in files ({path: md5}) that iBroadcast's library lists."""
+    rows = _listed(token)
+    found = {p for p, digest in files.items() if _track_for(p, digest, rows, None)}
+    rest = {p: digest for p, digest in files.items() if p not in found}
+    if rest:
+        md5s = library_md5s(token)
+        found |= {p for p, digest in rest.items() if _track_for(p, digest, rows, md5s)}
+    return found
+
+
+def listed_track_ids(paths, token, digests=None):
+    """{path: track id} for the paths the library lists, found as in_library
+    finds them. digests ({path: md5}) lets a file whose title tag differs from
+    its name be found by its checksum and size."""
+    rows = _listed(token)
+    digests = digests or {}
+    md5s = library_md5s(token) if digests else None
     out = {}
     for p in paths:
-        tid = ids.get((Path(p).stem, Path(p).stat().st_size))
+        tid = _track_for(p, digests.get(p), rows, md5s)
         if tid:
             out[str(p)] = tid
     return out
 
 
-def _fill_track_ids(paths, token, track_ids, log):
+def _fill_track_ids(paths, token, track_ids, log, digests=None):
     """A failure here only costs the pairing, never the backup's result."""
     if track_ids is None or not paths:
         return
     try:
-        track_ids.update(listed_track_ids(paths, token))
+        track_ids.update(listed_track_ids(paths, token, digests))
     except (IBroadcastError, OSError) as exc:
         log(f"ibroadcast: could not look up track ids: {exc}")
 
@@ -714,7 +749,7 @@ def backup(paths, log=lambda m: None, progress=lambda phase, done, total: None, 
         pending = [p for p in audio if p not in listed]
         if not pending:
             log(f"ibroadcast: already in library: {', '.join(p.name for p in audio)}")
-            _fill_track_ids(audio, token, track_ids, log)
+            _fill_track_ids(audio, token, track_ids, log, digests)
             return "skipped", "", ""
 
         sent = load_sent()
@@ -732,7 +767,7 @@ def backup(paths, log=lambda m: None, progress=lambda phase, done, total: None, 
         record_uploaded_names([p.stem for p in pending])
 
         missing = wait_until_listed({p: digests[p] for p in pending}, token, log, progress)
-        _fill_track_ids([p for p in audio if p not in missing], usable_token(log) or token, track_ids, log)
+        _fill_track_ids([p for p in audio if p not in missing], usable_token(log) or token, track_ids, log, digests)
         if missing:
             names = ", ".join(p.name for p in missing)
             log(f"ibroadcast: accepted but not listed after {CONFIRM_TIMEOUT // 60} minutes: {names}")

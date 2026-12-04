@@ -15,7 +15,6 @@ Endpoints:
   POST /choose-folder     — the Mac's folder picker, for the Stash form on YouTube
   GET  /stash_form.js     — the Stash form, shared by the app and the YouTube buttons
   GET  /magpie.user.js    — the userscript, for Tampermonkey to install and update
-  GET  /magpie-disk.user.js — the development stub that loads both scripts from disk
   GET  /settings          — the settings a person can change in the app
   POST /settings          — change some of them
   GET  /ibroadcast        — the iBroadcast connection
@@ -36,9 +35,15 @@ Endpoints:
   GET  /library/sync      — every difference between the folders and iBroadcast
   POST /library/sync/apply — resolve differences: use_ibroadcast, send, upload,
                             delete, delete_remote, download
+  GET  /activity          — every download, edit, move, delete and sync action
+                            of the last 30 days, newest first
+  POST /activity          — queue an edit, move, delete or sync action
+  POST /activity/undo     — undo an edit, move or delete (the newest without an id)
+  POST /activity/retry    — run a failed entry, or its failed Undo, again
 
 Downloads run as jobs (magpie_jobs.py), so closing the page that started one
 does not stop it, and jobs unfinished at shutdown resume on the next start.
+Changes to the library run the same way, as activity entries (magpie_activity.py).
 
 yt-dlp, ffmpeg, ffprobe and deno are Magpie's own pinned copies
 (magpie_tools.py), run directly with no shell. yt-dlp reports progress and
@@ -69,6 +74,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from threading import Lock, Thread
 
+import magpie_activity
 import magpie_ibroadcast
 import magpie_jobs
 import magpie_library
@@ -80,6 +86,8 @@ import magpie_tools
 # no threads.
 JOBS = None
 RUNNER = None
+ACTIVITY = None
+ACTIVITY_RUNNER = None
 
 # The song index and the watcher that keeps it current, when beets and
 # watchdog are installed. Also created in main().
@@ -275,6 +283,7 @@ def _config_defaults():
         "video_dir": DEFAULT_VIDEO_DIR,
         "ibroadcast_upload": DEFAULT_IBROADCAST_UPLOAD,
         "ibroadcast_delete": True,
+        "ibroadcast_delete_when": "now",
         "youtube_player_client": DEFAULT_YT_PLAYER_CLIENT,
         "library_folders": [],
         "name_rule": [dict(part) for part in DEFAULT_NAME_RULE],
@@ -312,6 +321,8 @@ def load_config():
         "ibroadcast_upload": _coerce_bool(data.get("ibroadcast_upload"),
                                           DEFAULT_IBROADCAST_UPLOAD),
         "ibroadcast_delete": _coerce_bool(data.get("ibroadcast_delete"), True),
+        "ibroadcast_delete_when": data.get("ibroadcast_delete_when")
+        if data.get("ibroadcast_delete_when") in magpie_library.DELETE_WHEN else "now",
         "youtube_player_client": _coerce_str(data.get("youtube_player_client"),
                                              DEFAULT_YT_PLAYER_CLIENT),
         "library_folders": _coerce_folders(data.get("library_folders")),
@@ -445,6 +456,7 @@ def settings_view():
     config = load_config()
     return {"ibroadcast_upload": config["ibroadcast_upload"],
             "ibroadcast_delete": config["ibroadcast_delete"],
+            "ibroadcast_delete_when": config["ibroadcast_delete_when"],
             "name_rule": config["name_rule"],
             "album_folders": config["album_folders"],
             "stash_format": config["stash_format"],
@@ -458,6 +470,8 @@ def save_settings(body):
         for key in ("ibroadcast_upload", "ibroadcast_delete", "album_folders"):
             if isinstance(body.get(key), bool):
                 raw[key] = body[key]
+        if body.get("ibroadcast_delete_when") in magpie_library.DELETE_WHEN:
+            raw["ibroadcast_delete_when"] = body["ibroadcast_delete_when"]
         if "name_rule" in body:
             rule = _coerce_rule(body["name_rule"], None)
             if rule is not None:
@@ -579,16 +593,31 @@ def clean_entries(raw):
     return entries
 
 
+def unique_name(name, taken):
+    """On macOS and Windows two names that differ only in case are one file,
+    so a playlist's second "Me at the Zoo" after "Me at the zoo" becomes
+    "Me at the Zoo (2)". taken holds the casefolded names given so far."""
+    if not name:
+        return name
+    candidate, n = name, 2
+    while candidate.casefold() in taken:
+        suffix = f" ({n})"
+        candidate = name[:MAX_NAME - len(suffix)] + suffix
+        n += 1
+    taken.add(candidate.casefold())
+    return candidate
+
+
 def plan_stash(record, entries, format, base, config):
     """Returns (dest folder, [(name, fields)]), one file per playlist entry."""
     dest = stash_dest(base, record, config)
     rule = config["name_rule"]
     if entries is None:
         return dest, [(file_name(rule, record), record)]
-    files = []
+    files, taken = [], set()
     for entry in entries:
         fields = dict(record, title=entry["title"], track=entry["track"])
-        files.append((file_name(rule, fields), fields))
+        files.append((unique_name(file_name(rule, fields), taken), fields))
     return dest, files
 
 
@@ -649,13 +678,34 @@ def library_rescan():
             dlog(f"library: pairing after rescan failed: {exc} ({exc.detail})")
 
 
+def held_tracks():
+    return ACTIVITY.held_tracks() if ACTIVITY is not None else set()
+
+
 def library_pair():
     """Returns the counts, or raises IBroadcastError when iBroadcast cannot be
     reached or there is no login."""
     token = magpie_ibroadcast.usable_token(dlog)
     if token is None:
         raise magpie_ibroadcast.not_connected()
-    return LIBRARY.pair(magpie_ibroadcast.fetch_library(token), magpie_ibroadcast.library_md5s(token))
+    return LIBRARY.pair(magpie_ibroadcast.fetch_library(token), magpie_ibroadcast.library_md5s(token),
+                        exclude=held_tracks())
+
+
+def purge_expired():
+    """Finish the deletes whose 30 days are up."""
+    if ACTIVITY is None or EDITOR is None:
+        return
+    cutoff = time.time() - magpie_library.HOLD_DAYS * 24 * 60 * 60
+    for entry in ACTIVITY.deletes():
+        if entry["created_at"] > cutoff or entry["state"] not in magpie_activity.FINISHED:
+            continue
+        try:
+            EDITOR.purge([r for r in entry["undo"] or [] if not r.get("restored")])
+        except magpie_ibroadcast.IBroadcastError as exc:
+            dlog(f"activity {entry['id']}: finishing the delete waits: {exc} ({exc.detail})")
+            continue
+        ACTIVITY.update(entry["id"], purged=1, undo_state="")
 
 
 def library_name_for(record):
@@ -684,7 +734,9 @@ def start_library():
                                           ffmpeg=library_ffmpeg, name_for=library_name_for, log=dlog,
                                           audio_dir=lambda: load_config()["audio_dir"],
                                           backup_on=lambda: load_config()["ibroadcast_upload"],
-                                          delete_remote=lambda: load_config()["ibroadcast_delete"])
+                                          delete_remote=lambda: load_config()["ibroadcast_delete"],
+                                          delete_when=lambda: load_config()["ibroadcast_delete_when"],
+                                          held_tracks=held_tracks)
     WAVEFORMS = magpie_library.WaveformWorker(LIBRARY, waveform_ffmpeg, dlog)
     LIBRARY.on_change = WAVEFORMS.poke
     WAVEFORMS.start()
@@ -703,6 +755,10 @@ def start_library():
     def first_scan():
         try:
             library_rescan()
+            if JOBS is not None:
+                filled = LIBRARY.fill_links(JOBS.saved_links())
+                if filled:
+                    dlog(f"library: {filled} song(s) got the YouTube link they were downloaded from")
             if WATCHER is not None:
                 WATCHER.start()
             if LIBRARY.counts()["unpaired"]:
@@ -710,6 +766,10 @@ def start_library():
         except Exception as exc:  # the index is a convenience; never stop the server
             dlog(f"library: startup scan or pairing failed: {exc}\n{traceback.format_exc()}")
         while True:
+            try:
+                purge_expired()
+            except Exception as exc:
+                dlog(f"library: could not finish old deletes: {exc}\n{traceback.format_exc()}")
             try:
                 if magpie_ibroadcast.load_token() is not None:
                     # Songs iBroadcast hadn't shown yet get paired once it does.
@@ -726,7 +786,7 @@ def start_library():
     Thread(target=first_scan, name="magpie-library-scan", daemon=True).start()
 
 
-def index_stash(paths, folder, track_ids, backup_status="", backup_detail=("", "")):
+def index_stash(paths, folder, track_ids, backup_status="", backup_detail=("", ""), links=None):
     """A backup that didn't happen is kept on the song, so Magpie backs it up
     once iBroadcast is connected or reachable."""
     if LIBRARY is None or not paths:
@@ -734,7 +794,7 @@ def index_stash(paths, folder, track_ids, backup_status="", backup_detail=("", "
     try:
         # A stash into a folder inside a library folder belongs to that library folder.
         folder = library_folder_for(Path(folder), load_config()) or folder
-        LIBRARY.add_files(paths, folder, track_ids)
+        LIBRARY.add_files(paths, folder, track_ids, links)
         text, action = backup_detail if isinstance(backup_detail, tuple) else (backup_detail, "retry")
         if backup_status in ("failed", "no_login", "unconfirmed"):
             for path in paths:
@@ -746,6 +806,300 @@ def index_stash(paths, folder, track_ids, backup_status="", backup_detail=("", "
                     item.store()
     except Exception as exc:
         dlog(f"library: could not index {paths}: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# The activity list: library changes, queued and kept
+# ---------------------------------------------------------------------------
+
+ACTIVITY_SYNC_ACTIONS = ("send", "upload", "use_ibroadcast", "download")
+LIBRARY_ERRORS = (magpie_library.EditError, magpie_ibroadcast.IBroadcastError, OSError)
+FILE_TROUBLE = "Magpie couldn't change that file. It may be open in another app, or on a drive that isn't connected."
+
+
+def move_song(song_id, folder_text):
+    """A folder outside the library folders joins them first, so the song
+    stays in the list. Raises EditError."""
+    folder = _coerce_dir(folder_text, None)
+    if folder is None or not folder.is_dir():
+        raise magpie_library.EditError("That isn't a folder Magpie can use. Choose a folder.", "choose_folder")
+    home = library_folder_for(folder, load_config())
+    added = home is None
+    if added:
+        error = add_library_folder(str(folder))
+        if error:
+            raise magpie_library.EditError(error["error"], error["action"])
+        home = folder
+        dlog(f"folders: added {folder} for a move")
+    result = EDITOR.move(song_id, folder, home)
+    if added:
+        Thread(target=library_rescan, name="magpie-library-rescan", daemon=True).start()
+    return result
+
+
+def _song_name(song_id):
+    item = LIBRARY.get(song_id) if LIBRARY is not None else None
+    return item.filepath.stem if item is not None else ""
+
+
+def _ids(value):
+    if not isinstance(value, list) or any(isinstance(v, bool) or not isinstance(v, int) for v in value):
+        return None
+    return list(value)
+
+
+def queue_activity(body):
+    """Returns (entry id, None) or (None, error reply)."""
+    kind = body.get("kind")
+    titles = body.get("track_names") if isinstance(body.get("track_names"), dict) else {}
+
+    def track_name(tid):
+        name = titles.get(str(tid))
+        return name if isinstance(name, str) else ""
+
+    lane = "library"
+    if kind == "edit":
+        song_id = body.get("id")
+        if isinstance(song_id, bool) or not isinstance(song_id, int):
+            return None, {"error": "id must be a song id"}
+        request = {"id": song_id}
+        if isinstance(body.get("title"), str):
+            request.update({key: body.get(key) if isinstance(body.get(key), str) else ""
+                            for key in ("title", "artist", "album")})
+        if isinstance(body.get("folder"), str) and body["folder"]:
+            request["folder"] = body["folder"]
+        names, keys = [_song_name(song_id)], [f"s{song_id}"]
+    elif kind == "move":
+        ids = _ids(body.get("ids"))
+        if not ids or not isinstance(body.get("folder"), str):
+            return None, {"error": "a move needs ids and a folder"}
+        request = {"ids": ids, "folder": body["folder"]}
+        names, keys = [_song_name(i) for i in ids], [f"s{i}" for i in ids]
+    elif kind == "delete":
+        ids, tracks = _ids(body.get("ids") or []), _ids(body.get("tracks") or [])
+        if ids is None or tracks is None or not (ids or tracks):
+            return None, {"error": "a delete needs song ids or track ids"}
+        request = {"ids": ids, "tracks": tracks}
+        names = [_song_name(i) for i in ids] + [track_name(t) for t in tracks]
+        keys = [f"s{i}" for i in ids] + [f"t{t}" for t in tracks]
+    elif kind == "sync":
+        action, ids = body.get("action"), _ids(body.get("ids"))
+        if action not in ACTIVITY_SYNC_ACTIONS or not ids:
+            return None, {"error": f"a sync needs ids and one of {ACTIVITY_SYNC_ACTIONS}"}
+        request = {"action": action, "ids": ids}
+        if action == "download":
+            names, keys = [track_name(t) for t in ids], [f"t{t}" for t in ids]
+        else:
+            names, keys = [_song_name(i) for i in ids], [f"s{i}" for i in ids]
+        if action == "upload":
+            lane = "upload"
+    else:
+        return None, {"error": "kind must be edit, move, delete or sync"}
+    entry_id = ACTIVITY.create(kind, request, names, keys, len(keys), lane)
+    ACTIVITY_RUNNER.submit(entry_id)
+    dlog(f"activity {entry_id}: queued {kind} {request}")
+    return entry_id, None
+
+
+def _failure(exc):
+    """(message, action) for an error in library work."""
+    if isinstance(exc, magpie_library.EditError):
+        return str(exc), exc.action
+    if isinstance(exc, magpie_ibroadcast.IBroadcastError):
+        dlog(f"activity: {exc} ({exc.detail})")
+        return str(exc), exc.action
+    dlog(f"activity: {exc}\n{traceback.format_exc()}")
+    return FILE_TROUBLE, "retry"
+
+
+def _first_error(results):
+    for outcome in results.values():
+        if outcome.get("ok") is False or outcome.get("deleted") is False:
+            return outcome.get("error") or "Something went wrong inside Magpie. Try again.", outcome.get("action") or "retry"
+    return "", ""
+
+
+def _ok_count(entry, results):
+    merged = {**(entry["results"] or {}), **results}
+    return sum(1 for r in merged.values() if r.get("ok") or r.get("deleted"))
+
+
+def run_edit(entry, request, report):
+    undo = dict(entry["undo"] or {})
+    key = f"s{request['id']}"
+    try:
+        song = None
+        if "title" in request:
+            result = EDITOR.edit(request["id"], request["title"], request["artist"], request["album"])
+            undo.setdefault("previous", result["previous"])
+            song = result["song"]
+        if request.get("folder"):
+            moved = move_song(request["id"], request["folder"])
+            if moved["previous_folder"] != str(Path(moved["song"]["path"]).parent):
+                undo.setdefault("previous_folder", moved["previous_folder"])
+            song = moved["song"]
+    except LIBRARY_ERRORS as exc:
+        error, action = _failure(exc)
+        if undo and song:
+            undo["path"] = song["path"]
+        return {"results": {key: {"ok": False, "error": error, "action": action}}, "undo": undo or None,
+                "error": error, "action": action}
+    if undo:
+        undo["path"] = song["path"]
+    return {"results": {key: {"ok": True, "song": song}}, "undo": undo or None}
+
+
+def run_move(entry, request, report):
+    undo, results = list(entry["undo"] or []), {}
+    for song_id in request["ids"]:
+        key = f"s{song_id}"
+        try:
+            moved = move_song(song_id, request["folder"])
+            if moved["previous_folder"] != str(Path(moved["song"]["path"]).parent):
+                undo.append({"id": song_id, "folder": moved["previous_folder"], "path": moved["song"]["path"]})
+            results[key] = {"ok": True}
+        except LIBRARY_ERRORS as exc:
+            error, action = _failure(exc)
+            results[key] = {"ok": False, "error": error, "action": action}
+        report(done=_ok_count(entry, results), undo=undo)
+    error, action = _first_error(results)
+    return {"results": results, "undo": undo or None, "error": error, "action": action}
+
+
+def run_delete(entry, request, report):
+    records, results = list(entry["undo"] or []), {}
+
+    def held(record):
+        for old in records:
+            if record.get("song_id") and old.get("song_id") == record["song_id"]:
+                old.update({k: v for k, v in record.items() if k != "held" or v})
+                break
+        else:
+            records.append(record)
+        report(undo=records)
+
+    error = action = ""
+    try:
+        if request["ids"]:
+            for song_id, outcome in EDITOR.delete(request["ids"], on_held=held).items():
+                results[f"s{song_id}"] = {k: v for k, v in outcome.items() if k != "record"}
+        if request["tracks"]:
+            for tid, outcome in EDITOR.delete_remote_tracks(request["tracks"]).items():
+                results[f"t{tid}"] = {k: v for k, v in outcome.items() if k != "record"}
+                if outcome["deleted"]:
+                    records.append(outcome["record"])
+    except LIBRARY_ERRORS as exc:
+        error, action = _failure(exc)
+    if not error:
+        error, action = _first_error(results)
+    undoable = any(EDITOR.undoable(r) for r in records)
+    return {"results": results, "undo": records if undoable else None, "error": error, "action": action}
+
+
+def run_sync(entry, request, report):
+    action, ids = request["action"], request["ids"]
+    try:
+        outcomes = EDITOR.upload_now(ids) if action == "upload" else EDITOR.apply(action, ids)
+    except LIBRARY_ERRORS as exc:
+        error, fix = _failure(exc)
+        return {"results": {}, "error": error, "action": fix}
+    prefix = "t" if action == "download" else "s"
+    results = {f"{prefix}{key}": outcome for key, outcome in outcomes.items()}
+    error, fix = _first_error(results)
+    return {"results": results, "error": error, "action": fix}
+
+
+def run_activity(entry, report):
+    if EDITOR is None:
+        return {"error": magpie_library.UNAVAILABLE, "action": "none", "undo": entry["undo"]}
+    run = {"edit": run_edit, "move": run_move, "delete": run_delete, "sync": run_sync}[entry["kind"]]
+    return run(entry, entry["request"], report)
+
+
+def _still_where(song_id, path):
+    """Raises EditError when the song isn't where the change left it, so an
+    Undo never acts on a song changed since, or on another one."""
+    item = LIBRARY.get(song_id)
+    if path and (item is None or str(item.filepath) != path):
+        raise magpie_library.EditError("This song has changed since, so Magpie left it as it is.", "none")
+
+
+def undo_activity(entry):
+    if EDITOR is None:
+        return {"error": magpie_library.UNAVAILABLE, "action": "none"}
+    kind, undo = entry["kind"], entry["undo"]
+    try:
+        if kind == "edit":
+            song_id = entry["request"]["id"]
+            _still_where(song_id, undo.get("path"))
+            if undo.get("previous_folder"):
+                moved = move_song(song_id, undo["previous_folder"])
+                undo["path"] = moved["song"]["path"]
+                undo.pop("previous_folder")
+                ACTIVITY.update(entry["id"], undo=undo)
+            if undo.get("previous"):
+                previous = undo["previous"]
+                EDITOR.edit(song_id, previous["title"], previous["artist"], previous["album"])
+        elif kind == "move":
+            for step in reversed(undo):
+                if step.get("undone"):
+                    continue
+                _still_where(step["id"], step.get("path"))
+                move_song(step["id"], step["folder"])
+                step["undone"] = True
+                ACTIVITY.update(entry["id"], undo=undo)
+        elif kind == "delete":
+            outcomes = EDITOR.restore(undo)
+            for n, outcome in outcomes.items():
+                if outcome.get("ok"):
+                    undo[n]["restored"] = True
+            ACTIVITY.update(entry["id"], undo=undo)
+            error, action = _first_error(outcomes)
+            if error:
+                return {"error": error, "action": action}
+    except LIBRARY_ERRORS as exc:
+        error, action = _failure(exc)
+        return {"error": error, "action": action}
+    return {}
+
+
+def download_entry(job):
+    """A stash, as the activity list shows it."""
+    message = job["message"]
+    failed = job["state"] == magpie_jobs.FAILED
+    counted = job["playlist"] and message.get("phase") == "playlist_item"
+    return {"id": "j" + job["id"], "kind": "download", "names": [job["name"] or job["url"]], "keys": ["j" + job["id"]],
+            "total": message.get("total") or 1 if counted else 1,
+            "done": message.get("current") or 0 if counted else int(job["state"] == magpie_jobs.DONE),
+            "state": job["state"], "error": message.get("error", "") if failed else "",
+            "action": message.get("action", "") if failed else "", "results": {}, "sync_action": "", "undo": "",
+            "job": job, "created_at": job["created_at"], "updated_at": job["updated_at"]}
+
+
+def activity_view():
+    entries = [magpie_activity.ActivityStore.public(e) for e in ACTIVITY.recent()]
+    entries += [download_entry(job) for job in JOBS.since(magpie_activity.KEEP_SECONDS)]
+    entries.sort(key=lambda e: e["created_at"], reverse=True)
+    return {"entries": entries[:300]}
+
+
+def retry_activity(entry):
+    """Run a failed entry again for what failed, or its failed Undo."""
+    if entry["undo_state"] == magpie_activity.FAILED:
+        ACTIVITY_RUNNER.submit(entry["id"], undo=True)
+        return True
+    if entry["state"] != magpie_activity.FAILED:
+        return False
+    failed = [key for key, r in (entry["results"] or {}).items() if r.get("ok") is False or r.get("deleted") is False]
+    request = dict(entry["request"])
+    if failed and entry["kind"] in ("move", "sync"):
+        request["ids"] = [int(key[1:]) for key in failed]
+    elif failed and entry["kind"] == "delete":
+        request["ids"] = [int(key[1:]) for key in failed if key[0] == "s"]
+        request["tracks"] = [int(key[1:]) for key in failed if key[0] == "t"]
+    ACTIVITY.update(entry["id"], request=request, error="", action="")
+    ACTIVITY_RUNNER.submit(entry["id"])
+    return True
 
 
 def ensure_config_file():
@@ -787,10 +1141,13 @@ BACKUP_SUFFIXES = {
 BACKUP_WARNINGS = ("unconfirmed", "failed", "no_login")
 
 
-def write_record(path, fields, ffmpeg):
+def write_record(path, fields, ffmpeg, link=""):
+    """link, the YouTube video, goes into the Comment tag."""
     tags = {key: fields[key] for key in ("title", "artist", "album") if fields.get(key)}
     if fields.get("track"):
         tags["track"] = fields["track"]
+    if link:
+        tags["comment"] = link
     if not tags:
         return
     try:
@@ -1066,8 +1423,6 @@ class MagpieHandler(BaseHTTPRequestHandler):
             self._serve_script(USERSCRIPT_PATH)
         elif path == "/stash_form.js":
             self._serve_script(STASH_FORM_PATH)
-        elif path == "/magpie-disk.user.js":
-            self._serve_script(SCRIPT_DIR / "magpie-disk.user.js")
         elif path == "/folders":
             self._handle_folders_get()
         elif path == "/library":
@@ -1076,6 +1431,13 @@ class MagpieHandler(BaseHTTPRequestHandler):
             self._handle_library_waveforms()
         elif path == "/library/sync":
             self._handle_library_sync()
+        elif path == "/activity":
+            if not self._check_auth():
+                self._send_json(401, {"error": "unauthorized"})
+            elif ACTIVITY is None:
+                self._send_json(200, {"entries": []})
+            else:
+                self._send_json(200, activity_view())
         elif path == "/ibroadcast":
             if self._check_auth():
                 self._send_json(200, CONNECTION.view())
@@ -1123,6 +1485,8 @@ class MagpieHandler(BaseHTTPRequestHandler):
             self._handle_library_pair()
         elif self.path in ("/library/edit", "/library/move", "/library/delete", "/library/sync/apply"):
             self._handle_library_edit(self.path)
+        elif self.path in ("/activity", "/activity/undo", "/activity/retry"):
+            self._handle_activity_post(self.path)
         elif self.path == "/ibroadcast/connect":
             if self._json_body() is not None:
                 self._send_json(200, CONNECTION.start())
@@ -1222,26 +1586,47 @@ class MagpieHandler(BaseHTTPRequestHandler):
         self._send_json(200, result)
 
     def _move_song(self, body):
-        """Move a song into the folder the person picked. A folder outside the
-        library folders joins them first, so the song stays in the list.
-        Returns the result, or None once an error response is sent."""
-        folder = _coerce_dir(body.get("folder"), None)
-        if folder is None or not folder.is_dir():
-            self._send_json(400, user_error("That isn't a folder Magpie can use. Choose a folder.", "choose_folder"))
+        """Returns the result, or None once an error response is sent."""
+        try:
+            return move_song(body.get("id"), body.get("folder"))
+        except magpie_library.EditError as exc:
+            self._send_json(400, user_error(str(exc), exc.action))
             return None
-        home = library_folder_for(folder, load_config())
-        added = home is None
-        if added:
-            error = add_library_folder(str(folder))
+
+    def _handle_activity_post(self, path):
+        body = self._json_body()
+        if body is None:
+            return
+        if ACTIVITY is None or EDITOR is None:
+            self._send_json(503, user_error(magpie_library.UNAVAILABLE, "none"))
+            return
+        if path == "/activity":
+            entry_id, error = queue_activity(body)
             if error:
                 self._send_json(400, error)
-                return None
-            home = folder
-            dlog(f"folders: added {folder} for a move")
-        result = EDITOR.move(body.get("id"), folder, home)
-        if added:
-            Thread(target=library_rescan, name="magpie-library-rescan", daemon=True).start()
-        return result
+                return
+            if body.get("wait"):
+                self._send_json(200, magpie_activity.ActivityStore.public(ACTIVITY.wait(entry_id, 60)))
+            else:
+                self._send_json(202, magpie_activity.ActivityStore.public(ACTIVITY.get(entry_id)))
+            return
+        entry = ACTIVITY.get(body["id"]) if isinstance(body.get("id"), str) else (
+            ACTIVITY.newest_undoable() if path == "/activity/undo" else None)
+        if path == "/activity/undo":
+            if entry is None or entry["undo_state"] not in ("ready", magpie_activity.FAILED):
+                self._send_json(400, user_error("There's nothing to undo.", "none"))
+                return
+            ACTIVITY_RUNNER.submit(entry["id"], undo=True)
+            if body.get("wait"):
+                entry = ACTIVITY.wait(entry["id"], 60, field="undo_state")
+                self._send_json(200, magpie_activity.ActivityStore.public(entry))
+            else:
+                self._send_json(202, magpie_activity.ActivityStore.public(ACTIVITY.get(entry["id"])))
+            return
+        if entry is None or not retry_activity(entry):
+            self._send_json(400, user_error("There's nothing to try again.", "refresh"))
+            return
+        self._send_json(202, magpie_activity.ActivityStore.public(ACTIVITY.get(entry["id"])))
 
     def _handle_library_waveforms(self):
         """Every song's waveform read so far ({id: "12,40,…"}), and how many
@@ -1591,13 +1976,13 @@ def run_stash(job, send_progress):
         fields["title"] = fields["title"] or name
         if JOBS is not None and job.get("id"):
             JOBS.set_name(job["id"], name)
-    if is_audio:
-        for p in produced:
-            write_record(p, fields, tools["ffmpeg"])
+    link = magpie_library.youtube_link(url)
+    for p in produced:
+        write_record(p, fields if is_audio else {}, tools["ffmpeg"], link)
     track_ids = {}
     suffix, backup_status, backup_detail = run_backup(
         produced, config["ibroadcast_upload"], is_audio, send_progress, track_ids)
-    index_stash(produced, dest_dir, track_ids, backup_status, backup_detail)
+    index_stash(produced, dest_dir, track_ids, backup_status, backup_detail, {str(p): link for p in produced})
     path = str(produced[-1]) if produced else str(dest_dir / f"{name}.{format}")
     send_progress(attach_backup_error(
         {"type": "done", "ok": True, "path": path,
@@ -1611,7 +1996,7 @@ def is_playlist_link(url):
     return bool(query.get("list")) and not query.get("v")
 
 
-YOUTUBE_HOSTS = {"www.youtube.com", "youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
+YOUTUBE_HOSTS = magpie_library.YOUTUBE_HOSTS
 OEMBED_URL = "https://www.youtube.com/oembed"
 
 
@@ -1748,9 +2133,11 @@ def download_playlist_parallel(plan, is_audio, dest_dir, tools, send_progress, c
     failed = [0]
     failed_titles = []
     produced = []
+    links = {}
 
     def dl(item):
         video_url, name, fields = item
+        link = magpie_library.youtube_link(video_url)
         if name:
             argv = download_argv(tools, config, video_url, str(dest_dir / f"{name}.%(ext)s"), is_audio)
         else:
@@ -1767,10 +2154,11 @@ def download_playlist_parallel(plan, is_audio, dest_dir, tools, send_progress, c
             ok, files = False, []
         for p in files:
             strip_quarantine(p)
-            if ok and is_audio:
-                write_record(p, dict(fields, title=fields["title"] or p.stem), tools["ffmpeg"])
+            if ok:
+                write_record(p, dict(fields, title=fields["title"] or p.stem) if is_audio else {}, tools["ffmpeg"], link)
         with lock:
             produced.extend(files)
+            links.update({str(p): link for p in files})
             if ok:
                 completed[0] += 1
             else:
@@ -1793,7 +2181,7 @@ def download_playlist_parallel(plan, is_audio, dest_dir, tools, send_progress, c
     track_ids = {}
     suffix, backup_status, backup_detail = run_backup(
         produced, config["ibroadcast_upload"], is_audio, send_progress, track_ids)
-    index_stash(produced, dest_dir, track_ids, backup_status, backup_detail)
+    index_stash(produced, dest_dir, track_ids, backup_status, backup_detail, links)
     saved = f"Saved {total} {noun}" if failed[0] == 0 else f"Saved {completed[0]} of {total} {noun}"
     msg = f"{saved} to {dest_label}{suffix}"
     if failed[0]:
@@ -1865,12 +2253,15 @@ def main():
     print(f"MAGPIE_TOKEN={AUTH_TOKEN}", flush=True)
     dlog(f"auth token: {AUTH_TOKEN}")
 
-    global JOBS, RUNNER
+    global JOBS, RUNNER, ACTIVITY, ACTIVITY_RUNNER
     JOBS = magpie_jobs.JobStore()
     RUNNER = magpie_jobs.JobRunner(JOBS, run_stash, dlog)
     dlog(f"jobs: {magpie_jobs.DB_PATH}")
+    ACTIVITY = magpie_activity.ActivityStore()
     seed_library_folders(JOBS)
     start_library()
+    ACTIVITY_RUNNER = magpie_activity.ActivityRunner(ACTIVITY, run_activity, undo_activity, dlog)
+    ACTIVITY_RUNNER.resume()
     Thread(target=prepare_tools, name="magpie-tools", daemon=True).start()
     resumed = JOBS.requeue_unfinished()
     for job_id in resumed:

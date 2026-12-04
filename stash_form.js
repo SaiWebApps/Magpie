@@ -488,5 +488,9 @@
     return { close };
   }
 
-  globalThis.MagpieStashForm = { open };
+  const form = { open };
+  globalThis.MagpieStashForm = form;
+  // Tampermonkey runs this file and magpie.user.js in a sandbox whose window
+  // isn't globalThis, and the userscript reads the form from that window.
+  if (typeof window !== 'undefined') window.MagpieStashForm = form;
 })();

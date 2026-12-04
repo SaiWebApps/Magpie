@@ -13,6 +13,7 @@ Each song carries Magpie's own fields next to what beets reads from the file:
     missing        1 when the file is no longer on disk, else 0
     waveform       the song's loudness in WAVE_BARS bars ("12,40,…", 0–100)
     waveform_md5   the md5 the waveform was read from; another md5 means read it again
+    source_url     the YouTube video the song was downloaded from, "" if none
 
 Pairing joins each file to its iBroadcast track once, by checksum first, then
 title and exact size, then title alone, then a looser title match that must
@@ -27,10 +28,12 @@ without the song index and reports the library as unavailable.
 import array
 import hashlib
 import os
+import secrets
 import shutil
 import subprocess
 import sys
 import threading
+import urllib.parse
 from pathlib import Path
 
 import magpie_paths
@@ -38,6 +41,34 @@ import magpie_paths
 AUDIO_SUFFIXES = {".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus", ".wma", ".aiff"}
 VIDEO_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".m4v"}
 MEDIA_SUFFIXES = AUDIO_SUFFIXES | VIDEO_SUFFIXES
+
+YOUTUBE_HOSTS = {"www.youtube.com", "youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
+
+# A deleted song's file waits in this hidden folder of its library folder,
+# on the same drive, until Undo puts it back or HOLD_DAYS pass and it goes
+# to the Trash. The scan skips folders whose names start with a dot.
+HOLD_FOLDER = ".magpie-deleted"
+HOLD_DAYS = 30
+
+# What happens in iBroadcast when a song is deleted: deleted for good now
+# (Undo uploads it again), moved to iBroadcast's trash (Undo restores it),
+# or left alone until HOLD_DAYS pass.
+DELETE_WHEN = ("now", "trash", "later")
+
+
+def youtube_link(text):
+    """The watch link of the YouTube video a link opens, or ""."""
+    if not isinstance(text, str):
+        return ""
+    parts = urllib.parse.urlsplit(text.strip())
+    host = parts.hostname or ""
+    if parts.scheme not in ("http", "https") or host not in YOUTUBE_HOSTS:
+        return ""
+    if host == "youtu.be":
+        video = parts.path.strip("/")
+    else:
+        video = (urllib.parse.parse_qs(parts.query).get("v") or [""])[0]
+    return f"https://www.youtube.com/watch?v={urllib.parse.quote(video, safe='')}" if video else ""
 
 # How far apart, in seconds, a file's length and an iBroadcast track's may be
 # for the loose title match to pair them.
@@ -258,6 +289,7 @@ class SongIndex:
             "ib_state": item.get("ib_state", ""),
             "ib_message": item.get("ib_message", ""),
             "ib_action": item.get("ib_action", ""),
+            "source_url": item.get("source_url") or "",
         }
 
     def songs(self):
@@ -317,6 +349,7 @@ class SongIndex:
         item["ib_track_id"] = 0
         item["pair_state"] = "unpaired"
         item["missing"] = 0
+        item["source_url"] = youtube_link(item.get("comments"))
         self.lib.add(item)
         return item
 
@@ -381,9 +414,11 @@ class SongIndex:
         self._changed()
         return stats
 
-    def add_files(self, paths, folder, track_ids=None):
-        """track_ids: {path: track id} the iBroadcast backup confirmed."""
+    def add_files(self, paths, folder, track_ids=None, links=None):
+        """track_ids: {path: track id} the iBroadcast backup confirmed.
+        links: {path: the YouTube link it was downloaded from}."""
         track_ids = track_ids or {}
+        links = links or {}
         with self.lock:
             known = {item.filepath: item for item in self._items()}
             for path in map(Path, paths):
@@ -400,18 +435,35 @@ class SongIndex:
                 if tid:
                     item["ib_track_id"] = int(tid)
                     item["pair_state"] = "paired"
+                link = youtube_link(links.get(str(path)) or links.get(path))
+                if link:
+                    item["source_url"] = link
                 item.store()
         self._changed()
 
+    def fill_links(self, links):
+        """Give songs that have no YouTube link the one in links ({path: link})."""
+        filled = 0
+        with self.lock:
+            for item in self._items():
+                link = youtube_link(links.get(str(item.filepath)))
+                if link and not item.get("source_url"):
+                    item["source_url"] = link
+                    item.store()
+                    filled += 1
+        return filled
+
     # ---- pairing ----
 
-    def pair(self, library, md5s):
+    def pair(self, library, md5s, exclude=()):
         """library is iBroadcast's library response, md5s its checksum set. A
-        track already paired with a song is never given to a second one."""
+        track already paired with a song is never given to a second one, and
+        a track in exclude (deleted, waiting for Undo) never to any."""
         tracks = decode_tracks(library)
         with self.lock:
             items = [i for i in self._items() if not _int(i.get("missing")) and not is_video(i.filepath)]
             claimed = {_int(i.get("ib_track_id")) for i in items if i.get("pair_state") == "paired"}
+            claimed |= {int(t) for t in exclude}
             claimed.discard(0)
             by_title, by_size = {}, {}
             for tid in sorted(tracks):
@@ -507,6 +559,19 @@ class SongIndex:
                 if item.filepath == Path(path):
                     return item
         return None
+
+    def readd(self, path, folder, song_id):
+        """List a file again under the id it had before it was deleted, when
+        no other song has taken that id, so what the activity list says about
+        it still points at it."""
+        with self.lock:
+            item = self._add(Path(path), folder)
+            if song_id and item.id != song_id and self.get(song_id) is None:
+                with self.lib.transaction() as tx:
+                    tx.mutate("UPDATE items SET id = ? WHERE id = ?", (song_id, item.id))
+                    tx.mutate("UPDATE item_attributes SET entity_id = ? WHERE entity_id = ?", (song_id, item.id))
+                item = self.get(song_id)
+            return item
 
 
 class FolderWatcher:
@@ -650,15 +715,20 @@ class LibraryEditor:
     the name rule gives a {title, artist, album} record; audio_dir() the
     folder songs downloaded from iBroadcast go to; backup_on() whether songs
     are backed up automatically; delete_remote() whether deleting a song also
-    deletes its iBroadcast track."""
+    deletes its iBroadcast track, and delete_when() how (DELETE_WHEN);
+    held_tracks() the iBroadcast tracks of deletes still waiting for Undo,
+    which the Sync view leaves out."""
 
     def __init__(self, index, ib, tags, ffmpeg, name_for, log=lambda m: None, audio_dir=None,
-                 backup_on=lambda: True, delete_remote=lambda: True):
+                 backup_on=lambda: True, delete_remote=lambda: True, delete_when=lambda: "now",
+                 held_tracks=lambda: set()):
         self.index, self.ib, self.tags, self.log = index, ib, tags, log
         self.ffmpeg, self.name_for = ffmpeg, name_for
         self.audio_dir = audio_dir
         self.backup_on = backup_on
         self.delete_remote = delete_remote
+        self.delete_when = delete_when
+        self.held_tracks = held_tracks
         self.lastmodified = ""
         self.last_counts = {}
 
@@ -866,44 +936,75 @@ class LibraryEditor:
         self._mark(item, "uploading")
         threading.Thread(target=self._upload_ids, args=([item.id],), name="magpie-upload", daemon=True).start()
 
-    # ---- delete ----
+    # ---- delete, Undo, and the end of the wait ----
 
-    def delete(self, song_ids):
-        """Move songs' files to the Trash, and delete their iBroadcast tracks
-        for good when delete_remote() says so. A song whose iBroadcast half
-        fails stays listed as failed, with its file already in the Trash.
-        Without the iBroadcast half, its track stays and shows as only in
-        iBroadcast."""
-        from send2trash import send2trash
+    def _when(self):
+        when = self.delete_when()
+        return when if when in DELETE_WHEN else "now"
 
+    @staticmethod
+    def _hold(item):
+        """Move a song's file into the hidden folder of its library folder."""
+        path = item.filepath
+        home = Path(item.get("magpie_folder") or path.parent)
+        if not home.is_dir() or home not in path.parents:
+            home = path.parent
+        place = home / HOLD_FOLDER / secrets.token_hex(6)
+        place.mkdir(parents=True, exist_ok=True)
+        dest = place / path.name
+        shutil.move(str(path), str(dest))
+        return dest
+
+    def delete(self, song_ids, on_held=lambda record: None):
+        """Move songs' files into the hidden folder, take them off the list,
+        and deal with their iBroadcast tracks as delete_when() says, when
+        delete_remote() is on. A song whose iBroadcast half fails stays
+        listed as failed. Without the iBroadcast half, its track stays and
+        shows as only in iBroadcast.
+
+        Each outcome carries a record of what Undo needs; on_held(record) is
+        called as soon as a file is in the hidden folder, before iBroadcast is
+        asked anything."""
+        when = self._when() if self.delete_remote() else "kept"
         with self.index.lock:
-            items, stuck = [], {}
+            items, stuck, records = [], {}, {}
             for song_id in song_ids:
                 item = self.index.get(song_id)
                 if item is None:
                     continue
+                tid = _int(item.get("ib_track_id"))
+                record = {"song_id": item.id, "name": item.filepath.stem, "path": str(item.filepath), "held": "",
+                          "folder": item.get("magpie_folder", ""), "ib_track_id": tid,
+                          "ib": when if tid else "kept", "source_url": item.get("source_url") or "",
+                          "ib_title": item.get("ib_title"), "ib_album": item.get("ib_album")}
                 if item.filepath.is_file():
                     try:
-                        send2trash(str(item.filepath))
+                        record["held"] = str(self._hold(item))
                     except OSError as exc:
-                        self.log(f"library: could not trash {item.filepath}: {exc}")
+                        self.log(f"library: could not set {item.filepath} aside: {exc}")
                         stuck[item.id] = {"deleted": False, "action": "show_in_finder",
-                                          "error": f"“{item.filepath.stem}” couldn't be moved to the Trash because "
+                                          "error": f"“{item.filepath.stem}” couldn't be deleted because "
                                                    "another app is using it. Quit that app, then try again."}
                         continue
-                    self.log(f"library: moved {item.filepath} to the Trash")
+                    self.log(f"library: set {item.filepath} aside in {record['held']}")
+                records[item.id] = record
+                on_held(record)
                 item["missing"] = 1
                 item["ib_state"], item["ib_message"] = "deleting", ""
                 item.store()
                 items.append(item)
-            paired = [i for i in items if _int(i.get("ib_track_id"))] if self.delete_remote() else []
+            paired = [i for i in items if records[i.id]["ib"] in ("now", "trash")]
             paired_ids = {i.id for i in paired}
             results = {}
             if paired:
                 try:
                     token = self._token()
                     ids = [_int(i.get("ib_track_id")) for i in paired]
-                    self.ib.delete_tracks(ids, token)
+                    if when == "trash":
+                        self.ib.trash_tracks(ids, token)
+                    else:
+                        self.ib.delete_tracks(ids, token)
+                        self.ib.forget_sent([i.get("md5") for i in paired])
                     tracks, _, _ = self._remote(token)
                     for item in paired:
                         if _int(item.get("ib_track_id")) in tracks:
@@ -916,12 +1017,150 @@ class LibraryEditor:
             for item in items:
                 if item.get("ib_state") == "failed" and item.id in paired_ids:
                     results[item.id] = {"deleted": False, "error": item.get("ib_message"),
-                                        "action": item.get("ib_action") or "retry"}
+                                        "action": item.get("ib_action") or "retry", "record": records[item.id]}
                 else:
-                    results[item.id] = {"deleted": True}
+                    results[item.id] = {"deleted": True, "record": records[item.id]}
                     item.remove(delete=False)
             self.log(f"library: delete {results}")
             return results
+
+    def delete_remote_tracks(self, track_ids):
+        """Delete tracks that only iBroadcast has, as delete_when() says."""
+        when = self._when()
+        ids = [int(t) for t in track_ids]
+        token = self._token()
+        before, _, _ = self._remote(token)
+        if when == "trash":
+            self.ib.trash_tracks(ids, token)
+        elif when == "now":
+            self.ib.delete_tracks(ids, token)
+        after, _, _ = self._remote(token)
+        out = {}
+        for tid in ids:
+            record = {"ib_track_id": tid, "ib": when, "held": "", "path": "",
+                      "name": ((before.get(tid) or {}).get("title") or "").strip()}
+            out[tid] = {"deleted": when == "later" or tid not in after, "record": record}
+        return out
+
+    @staticmethod
+    def undoable(record):
+        return bool(record.get("held")) or (record.get("ib") in ("trash", "later") and record.get("ib_track_id"))
+
+    def restore(self, records):
+        """Undo deletes: each file goes back where it was and onto the list,
+        paired with its iBroadcast track again. A track in iBroadcast's trash
+        is restored; one deleted for good is uploaded again, as a new track.
+        Returns {record index: outcome}."""
+        outcomes, restore_ids, uploads, back = {}, [], [], {}
+        with self.index.lock:
+            for n, record in enumerate(records):
+                if record.get("restored"):
+                    outcomes[n] = {"ok": True}
+                    continue
+                if not self.undoable(record):
+                    outcomes[n] = {"ok": False, "action": "none",
+                                   "error": "iBroadcast deleted this song for good, so it can't be put back."}
+                    continue
+                tid, mode = _int(record.get("ib_track_id")), record.get("ib")
+                item = None
+                if record.get("held"):
+                    held, original = Path(record["held"]), Path(record["path"])
+                    existing = self.index.find(original)
+                    if existing is not None and tid and _int(existing.get("ib_track_id")) == tid and mode == "now":
+                        mode = "trash"     # the delete didn't finish, so the track may only be in the trash
+                    if not held.is_file():
+                        outcomes[n] = {"ok": False, "action": "none",
+                                       "error": f"“{record['name']}” isn't in Recently Deleted anymore."}
+                        continue
+                    if original.exists():
+                        outcomes[n] = {"ok": False, "action": "none",
+                                       "error": f"There's already a song called “{original.stem}” in "
+                                                f"{original.parent.name}. Rename it first."}
+                        continue
+                    original.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(held), str(original))
+                    record["held"] = ""
+                    try:
+                        held.parent.rmdir()
+                    except OSError:
+                        pass
+                    item = self.index.find(original) or self.index.readd(
+                        original, record.get("folder") or original.parent, record.get("song_id"))
+                    item["missing"] = 0
+                    item["magpie_folder"] = record.get("folder") or str(original.parent)
+                    if record.get("source_url"):
+                        item["source_url"] = record["source_url"]
+                    item["ib_state"], item["ib_message"], item["ib_action"] = "", "", ""
+                    item["ib_track_id"], item["pair_state"] = 0, "unpaired"
+                    if tid and mode in ("kept", "later"):
+                        item["ib_track_id"], item["pair_state"] = tid, "paired"
+                        if record.get("ib_title") is not None:
+                            item["ib_title"], item["ib_album"] = record["ib_title"], record.get("ib_album")
+                    item.store()
+                    self.log(f"library: put {original} back")
+                    if tid and mode == "now" and not is_video(original):
+                        uploads.append(item.id)
+                if tid and mode == "trash":
+                    restore_ids.append(tid)
+                    back[tid] = (n, item, record)
+                else:
+                    outcomes[n] = {"ok": True}
+            if restore_ids:
+                try:
+                    token = self._token()
+                    self.ib.restore_tracks(restore_ids, token)
+                    tracks, _, _ = self._remote(token)
+                except self.ib.IBroadcastError as exc:
+                    self.log(f"library: restore failed: {exc} ({getattr(exc, 'detail', '')})")
+                    tracks = None
+                for tid, (n, item, record) in back.items():
+                    if item is None and record.get("path"):
+                        item = self.index.find(record["path"])
+                    if tracks is not None and tid in tracks:
+                        outcomes[n] = {"ok": True}
+                        if item is not None:
+                            item["ib_track_id"], item["pair_state"] = tid, "paired"
+                            if record.get("ib_title") is not None:
+                                item["ib_title"], item["ib_album"] = record["ib_title"], record.get("ib_album")
+                            self._mark(item, "synced")
+                    else:
+                        outcomes[n] = {"ok": False, "action": "retry",
+                                       "error": "iBroadcast didn't put this song back. Try again in a minute."}
+                        if item is not None:
+                            self._mark(item, "failed", "iBroadcast didn't put this song back.", action="upload")
+        for song_id in uploads:
+            item = self.index.get(song_id)
+            if item is not None:
+                self._mark(item, "uploading")
+        if uploads:
+            threading.Thread(target=self._upload_ids, args=(uploads,), name="magpie-upload", daemon=True).start()
+        self.index._changed()
+        return outcomes
+
+    def purge(self, records):
+        """The end of the wait: held files go to the Trash, and tracks kept for
+        Undo are deleted for good. A track a song on the list is paired with
+        again is left alone. Raises IBroadcastError to be tried again later."""
+        from send2trash import send2trash
+
+        with self.index.lock:
+            claimed = {_int(i.get("ib_track_id")) for i in self.index._items()}
+        trashed = [r["ib_track_id"] for r in records if r.get("ib") == "trash" and r.get("ib_track_id")]
+        waiting = [r["ib_track_id"] for r in records if r.get("ib") == "later" and r.get("ib_track_id")
+                   and r["ib_track_id"] not in claimed]
+        if trashed or waiting:
+            token = self._token()
+            self.ib.empty_trash(trashed, token)
+            self.ib.delete_tracks(waiting, token)
+        for record in records:
+            held = Path(record["held"]) if record.get("held") else None
+            if held is not None and held.exists():
+                send2trash(str(held))
+                try:
+                    held.parent.rmdir()
+                except OSError:
+                    pass
+        self.log(f"library: finished {len(records)} delete(s) after {HOLD_DAYS} days")
 
     # ---- the Sync view ----
 
@@ -971,12 +1210,13 @@ class LibraryEditor:
                     if item.get("ib_title") is None:
                         item["ib_title"], item["ib_album"] = remote
                         item.store()
+        held = {int(t) for t in self.held_tracks()}
         groups["only_in_ibroadcast"] = sorted(
             ({"ib_track_id": tid, "remote": {"title": (row.get("title") or "").strip(),
                                              "album": self._album_name(row, albums),
                                              "artist": self._artist_name(row, artists),
                                              "length": _float(row.get("length"))}}
-             for tid, row in tracks.items() if tid not in claimed),
+             for tid, row in tracks.items() if tid not in claimed and tid not in held),
             key=lambda e: e["remote"]["title"].casefold())
         counts = {"matching": matching, **{key: len(value) for key, value in groups.items()}}
         counts["to_review"] = sum(len(value) for value in groups.values())
@@ -987,10 +1227,7 @@ class LibraryEditor:
         """Resolve Sync view entries. ids are song ids, or track ids for
         delete_remote and download. Returns {id: outcome}."""
         if action == "delete_remote":
-            token = self._token()
-            self.ib.delete_tracks(ids, token)
-            tracks, _, _ = self._remote(token)
-            return {tid: {"deleted": int(tid) not in tracks} for tid in ids}
+            return self.delete_remote_tracks(ids)
         if action == "delete":
             return self.delete(ids)
         if action == "download":
@@ -1037,6 +1274,24 @@ class LibraryEditor:
                 outcomes = {i: {"started": True} for i in ids}
             else:
                 raise EditError("Magpie didn't recognise that action.", "refresh")
+        return outcomes
+
+    def upload_now(self, ids):
+        """Back songs up and wait until iBroadcast shows them or says why not."""
+        with self.index.lock:
+            items = [self._item(i) for i in ids]
+            items = [item for item in items if not is_video(item.filepath)]
+            for item in items:
+                self._mark(item, "uploading")
+        self._upload_ids([item.id for item in items])
+        outcomes = {}
+        for item in items:
+            now = self.index.get(item.id)
+            if now is None:
+                continue
+            ok = now.get("ib_state") == "synced"
+            outcomes[item.id] = {"ok": ok} if ok else {"ok": False, "error": now.get("ib_message", ""),
+                                                       "action": now.get("ib_action") or "retry"}
         return outcomes
 
     def _upload_ids(self, ids):

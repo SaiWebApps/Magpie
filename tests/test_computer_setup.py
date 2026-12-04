@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Per-OS behaviour: folders, the macOS file move, file names, the server's
-bind, the bundled-tool installer, and how the iBroadcast token is protected.
+bind, the bundled-tool installer, how the iBroadcast token is protected, and
+the first steps of connecting to iBroadcast.
 
-These run in-process with no network.
+All but the last run in-process with no network.
 """
 
 import gzip
@@ -308,29 +309,16 @@ class TokenStorageTests(TempDirTestCase):
 
 
 class DeviceLoginTests(unittest.TestCase):
-    """How the device-code login reads iBroadcast's answers, with no network."""
+    """The first steps of connecting to iBroadcast, against iBroadcast itself."""
 
     def setUp(self):
-        self.saved = magpie_ibroadcast._json_request
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
+            os.environ.pop(name, None)
 
-    def tearDown(self):
-        magpie_ibroadcast._json_request = self.saved
+    def test_a_new_code_waits_for_approval(self):
+        device = magpie_ibroadcast.request_device_code()
+        self.assertTrue(device.get("device_code") and device.get("user_code") and device.get("verification_uri"), device)
+        self.assertEqual(magpie_ibroadcast.exchange_device_code(device["device_code"]), "pending")
 
-    def answer(self, status, obj):
-        magpie_ibroadcast._json_request = lambda *args, **kwargs: (status, obj)
-        return magpie_ibroadcast.exchange_device_code("code")
-
-    def test_waiting_and_expired_codes(self):
-        self.assertEqual(self.answer(400, {"error": "authorization_pending"}), "pending")
-        self.assertEqual(self.answer(400, {"error": "invalid_grant",
-                                           "error_description": "Invalid grant: device code has expired"}),
-                         "expired")
-        self.assertEqual(self.answer(400, {"error": "expired_token"}), "expired")
-
-    def test_refusal_raises(self):
-        with self.assertRaises(magpie_ibroadcast.IBroadcastError):
-            self.answer(400, {"error": "access_denied"})
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_a_code_iBroadcast_doesnt_know_has_to_be_replaced(self):
+        self.assertEqual(magpie_ibroadcast.exchange_device_code("not-a-code-iBroadcast-gave"), "expired")
