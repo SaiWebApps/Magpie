@@ -6,8 +6,8 @@ iBroadcast.
 Needs beets (requirements.txt). Every index lives in a temporary folder, and
 BEETSDIR points there before beets reads any config, so neither the user's
 Magpie data nor a beets setup is touched. The editor works against the
-iBroadcast account the app is connected to: every track a test needs is a
-real upload, deleted when the test ends.
+iBroadcast test account (tests/ibroadcast_login.py): every track a test needs
+is a real upload, deleted when the test ends.
 """
 
 import hashlib
@@ -366,7 +366,7 @@ class EditorTests(unittest.TestCase):
         # Never the user's real Trash.
         self.saved_trash = send2trash.send2trash
         send2trash.send2trash = lambda path: shutil.move(path, self.trash / Path(path).name)
-        # The editor uses its own copy of the app's login, which it never
+        # The editor uses its own copy of the test login, which it never
         # renews (see isolated_server.py), and its own record of what it sent.
         self.saved_ib = {name: getattr(magpie_ibroadcast, name)
                          for name in ("TOKEN_PATH", "SENT_PATH", "NAMES_PATH", "refresh_token")}
@@ -628,6 +628,7 @@ class EditorTests(unittest.TestCase):
         self.assertNotEqual(song["ib_track_id"], tid)
         self.assertEqual(remote(song["ib_track_id"])["title"], path.stem)
 
+    @runs_alone
     def test_deleting_for_good_empties_the_whole_trash(self):
         """iBroadcast has no way to delete one track for good, so deleting
         one empties the trash; the Settings window says so."""

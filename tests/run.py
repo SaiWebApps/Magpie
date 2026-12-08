@@ -65,14 +65,20 @@ def start_front_end(report):
 
 
 def renew_login_once():
-    """Returns False, having said why, when the person's iBroadcast trash
-    holds songs of their own, which a test's delete for good would empty."""
+    """Returns False, having said why, when there is no test login, or when the
+    test account's iBroadcast trash holds songs no test made, which a test's
+    delete for good would empty."""
+    import ibroadcast_login
     import test_jobs
-    test_jobs.ib_token()        # renewed here once, if it needs it
+    try:
+        test_jobs.ib_token()        # renewed here once, if it needs it
+    except ibroadcast_login.LoginError as exc:
+        print(f"Tests not run. {exc}")
+        return False
     os.environ["MAGPIE_TEST_LOGIN_READY"] = "1"     # so no worker ever renews it
     theirs = test_jobs.not_test_songs_in_trash()
     if theirs:
-        print(f"Tests not run: your iBroadcast trash holds {len(theirs)} song(s) of your own, such as "
+        print(f"Tests not run: the test account's iBroadcast trash holds {len(theirs)} song(s) no test made, such as "
               f"“{theirs[0]}”. A test that deletes a song for good empties the whole trash. "
               "Restore those songs or empty the trash in iBroadcast, then run the tests again.")
     return not theirs

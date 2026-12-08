@@ -28,8 +28,11 @@ Tests run only through `make test`. Proof that something works is its `make test
 
 ## Real only
 Tests drive the real app, real YouTube and real iBroadcast: no fakes, mocks, stubs or saved pages,
-and no app code added for tests. A test reads this machine's setup from the app (folders, login,
+and no app code added for tests. A test reads this machine's setup from the app (folders,
 where it is installed) and changes only what it created.
+
+Live iBroadcast tests use a test account, never the app's login: `IBROADCAST_TEST_*` environment
+variables or `.env.test` (see `.env.test.example`), set up with `make ibroadcast-test-login`.
 
 ## UI
 Build the design the user asked for. To build a different one, describe it and get a yes first.

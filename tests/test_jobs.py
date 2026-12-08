@@ -4,8 +4,8 @@
 Each test starts the real server (tests/isolated_server.py) on a spare port with
 all state in a temporary MAGPIE_HOME, and talks to it with http.client, which
 connects directly rather than through any proxy. Every stash downloads from
-YouTube with the app's bundled tools, and a backup goes to the iBroadcast
-account the app is connected to; each test deletes the tracks it sent.
+YouTube with the app's bundled tools, and a backup goes to the iBroadcast test
+account (tests/ibroadcast_login.py); each test deletes the tracks it sent.
 """
 
 import hashlib
@@ -26,7 +26,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SERVE = HERE / "isolated_server.py"
 sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
 
+import ibroadcast_login  # noqa: E402
 import magpie_ibroadcast  # noqa: E402
 import magpie_paths  # noqa: E402
 import magpie_server  # noqa: E402
@@ -55,30 +57,19 @@ TOOLS = magpie_tools.tool_paths(APP_DIRS.bin)
 # only ever finds, and deletes, its own; tests running side by side each have
 # their own.
 RUN = f"MagpieTest_{time.strftime('%m%d_%H%M%S')}_{os.getpid()}"
-LOGIN_FRESH_FOR = 45 * 60
 _login = {}
+# Code run inside a test process must never fall back to the app's own login,
+# such as a backup still running after its test put the paths back.
+magpie_ibroadcast.TOKEN_PATH = Path(tempfile.gettempdir()) / f"{RUN}-no-login" / "ibroadcast-token.json"
 
 
 def ib_token():
-    """The app's iBroadcast login with at least LOGIN_FRESH_FOR seconds left,
-    so that no test server's copy ever needs renewing. When it has less, it is
-    renewed here once, as the app renews it, into the app's own file. Tests
+    """The test account's iBroadcast login (tests/ibroadcast_login.py). Tests
     running side by side (MAGPIE_TEST_LOGIN_READY, set by tests/run.py once it
     has renewed it) only read it: renewing it in two places at once leaves only
     one of the two logins working."""
     if not _login:
-        saved = magpie_ibroadcast.TOKEN_PATH
-        magpie_ibroadcast.TOKEN_PATH = APP_DIRS.ibroadcast_token
-        try:
-            token = magpie_ibroadcast.load_token()
-            if token is None:
-                raise AssertionError("Magpie isn't connected to iBroadcast. Connect it in Magpie's Settings › iBroadcast.")
-            if not os.environ.get("MAGPIE_TEST_LOGIN_READY") and token.get("expires_at", 0) - time.time() < LOGIN_FRESH_FOR:
-                token = magpie_ibroadcast.refresh_token(token)
-                magpie_ibroadcast.save_token(token)
-        finally:
-            magpie_ibroadcast.TOKEN_PATH = saved
-        _login.update(token)
+        _login.update(ibroadcast_login.load(renew=not os.environ.get("MAGPIE_TEST_LOGIN_READY")))
     return dict(_login)
 
 
@@ -167,7 +158,7 @@ class Server:
     """One isolated server process. Several can share a temp dir in turn,
     which is how the restart test hands a job database to a second run.
 
-    ibroadcast gives the server a copy of the app's iBroadcast login and turns
+    ibroadcast gives the server a copy of the test iBroadcast login and turns
     backup on; backup alone sets backup either way, with no login."""
 
     def __init__(self, tmp, ibroadcast=False, backup=None, env=None):

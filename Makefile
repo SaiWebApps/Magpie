@@ -23,7 +23,7 @@ OLD_AGENT   := $(HOME)/Library/LaunchAgents/com.magpie.stash-server.plist
 OPEN_APP    := env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy -u NO_PROXY -u no_proxy open "$(APP)"
 
 .PHONY: install uninstall reinstall start stop restart status check deps app logs help \
-        ibroadcast-login ibroadcast-status test test-one test-mac userscript quit-app
+        ibroadcast-login ibroadcast-status ibroadcast-test-login test test-one test-mac userscript quit-app
 
 help: ## Show available targets
 	@grep -E '^[a-z].*:.*##' $(MAKEFILE_LIST) | sed 's/:.*## /\t/' | column -t -s '	'
@@ -122,6 +122,9 @@ userscript: deps ## Put Magpie's buttons on YouTube: install magpie.user.js in t
 
 ibroadcast-login: ## Authorize iBroadcast backup (one time, opens a code prompt)
 	@python3 -u "$(CURDIR)/magpie_ibroadcast.py" login
+
+ibroadcast-test-login: ## Give the live tests a test account's iBroadcast login (writes .env.test)
+	@python3 -u "$(CURDIR)/tests/ibroadcast_login.py"
 
 ibroadcast-status: ## Check whether iBroadcast backup is connected
 	@python3 "$(CURDIR)/magpie_ibroadcast.py" status || true

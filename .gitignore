@@ -3,6 +3,8 @@ __pycache__/
 *.pyc
 /tmp/
 .claude/
+.env.test*
+!.env.test.example
 build/
 desktop/node_modules/
 desktop/dist/
