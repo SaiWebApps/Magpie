@@ -687,7 +687,7 @@ class WaveformWorker:
 
 
 # ---------------------------------------------------------------------------
-# Editing: change and delete in both places, and the Sync view
+# Editing: change and delete in both places, and compare the two
 # ---------------------------------------------------------------------------
 
 class EditError(Exception):
@@ -717,7 +717,7 @@ class LibraryEditor:
     are backed up automatically; delete_remote() whether deleting a song also
     deletes its iBroadcast track, and delete_when() how (DELETE_WHEN);
     held_tracks() the iBroadcast tracks of deletes still waiting for Undo,
-    which the Sync view leaves out."""
+    which the comparison with iBroadcast leaves out."""
 
     def __init__(self, index, ib, tags, ffmpeg, name_for, log=lambda m: None, audio_dir=None,
                  backup_on=lambda: True, delete_remote=lambda: True, delete_when=lambda: "now",
@@ -1160,7 +1160,7 @@ class LibraryEditor:
                     pass
         self.log(f"library: finished {len(records)} delete(s) after {HOLD_DAYS} days")
 
-    # ---- the Sync view ----
+    # ---- differences from iBroadcast ----
 
     def sync_view(self):
         """Every difference between the folders and iBroadcast, by track id.
@@ -1222,7 +1222,7 @@ class LibraryEditor:
         return {"counts": counts, "groups": groups}
 
     def apply(self, action, ids):
-        """Resolve Sync view entries. ids are song ids, or track ids for
+        """Resolve differences from iBroadcast. ids are song ids, or track ids for
         delete_remote and download. Returns {id: outcome}."""
         if action == "delete_remote":
             return self.delete_remote_tracks(ids)
@@ -1405,7 +1405,7 @@ class LibraryEditor:
     # ---- noticing changes made in iBroadcast ----
 
     def check_remote(self):
-        """Recount the Sync view when iBroadcast's library changed since the
+        """Recount the differences when iBroadcast's library changed since the
         last check. Costs one status request when nothing changed."""
         token = self._token()
         stamp = self.ib.library_lastmodified(token)

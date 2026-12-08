@@ -102,7 +102,7 @@ describe("buildItems: songs", () => {
     expect(one(song({ pair_state: "paired" }), { account: "needs_permission" }).ib).toEqual({ k: "none" });
   });
 
-  it("shows a mismatch from either review group of the Sync view", () => {
+  it("shows a mismatch on a song in either review group", () => {
     const a = song({ pair_state: "paired" }), b = song({ pair_state: "paired" });
     const sync = emptySync({ renamed_in_ibroadcast: [entry(a)], changed_on_mac: [entry(b)] });
     const [ia, ib] = buildItems([a, b], sync, [], FOLDERS, "connected", new Map());

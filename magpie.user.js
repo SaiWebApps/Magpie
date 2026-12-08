@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Magpie
 // @namespace    com.magpie.stash
-// @version      2.12.1
+// @version      2.12.2
 // @description  One-click YouTube audio/video stash via local server
 // @match        https://www.youtube.com/*
 // @match        https://youtube.com/*
@@ -425,7 +425,7 @@
           const actions = msg.backup_status === 'no_login' ? [connectAction(), stopBackupsAction()]
             : msg.backup_action === 'connect_ibroadcast' ? [connectAction()] : [];
           const detail = msg.backup_status === 'failed' && msg.backup_action === 'retry'
-            ? msg.backup_error + ' You can upload it again from the Sync view in Magpie.' : msg.backup_error;
+            ? msg.backup_error + ' To try again, open Magpie, click Failed on the song\'s card, then Back Up.' : msg.backup_error;
           if (earlierAt) setLabel(btn, btn._defaultLabel || BASE_LABEL, { color: 'rgba(255,255,255,0.1)' });
           else setLabel(btn, warning, { color: '#2a6a2a' });
           showStashed(when + msg.message + '.', { tone: 'warn', detail: detail, actions: actions });

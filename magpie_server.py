@@ -99,7 +99,7 @@ WAVEFORMS = None
 CONNECTION = magpie_ibroadcast.Connection(lambda m: dlog(m))
 
 # How often to ask iBroadcast whether its library changed (one small status
-# request); the Sync view is recounted only when it did.
+# request); the differences are recounted only when it did.
 REMOTE_CHECK_SECONDS = 5 * 60
 
 VERSION = "2.0-http"

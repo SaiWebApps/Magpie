@@ -41,8 +41,8 @@ login" on in Settings, it starts at login with no window or Dock icon. Closing
 its window (⌘Q, ⌘W or the red button) leaves it in the menu bar; it has a Dock
 icon only while the window is open, and quits from the menu bar icon's menu.
 Its window lists every song in your library folders, renames and deletes songs
-here and in iBroadcast together, and shows anything that differs between the
-two in its Sync view.
+here and in iBroadcast together, and shows on each song's card how it differs
+from iBroadcast.
 
 Then install the userscript by opening this URL with Tampermonkey enabled:
 
@@ -152,9 +152,9 @@ make ibroadcast-status
 What it does and doesn't do:
 
 - **Edits reach iBroadcast.** Changing a song's title, artist or album in
-  Magpie changes its iBroadcast track in place. Deleting a song in Magpie
-  deletes its track too, unless **Delete from iBroadcast too** is off in
-  Settings; then the track stays and shows as only in iBroadcast.
+  Magpie changes its iBroadcast track in place. **When you delete a song** in
+  Settings says what happens to its track. If you keep it on iBroadcast, it
+  stays in the library with a **Download** button.
 - **Audio only.** MP4 video stashes are never sent; iBroadcast is a music
   service.
 - **Duplicates are skipped.** A file counts as already there only when your
@@ -163,7 +163,8 @@ What it does and doesn't do:
   record of what it sent is not enough on its own: iBroadcast sometimes
   accepts an upload and never lists it, and that file gets sent again.
 - **A failed upload never fails a stash.** The local file is already saved by
-  then. The button says so, and the reason is one hover away.
+  then. The button says so, and the line below the video says why. To try
+  again, click **Failed** on the song's card in Magpie, then **Back Up**.
 - **✅ means iBroadcast lists the track.** iBroadcast accepts an upload before
   it processes it, and a new track can take a minute or more to appear.
   Magpie waits until your library shows it, checking every 2 seconds,
@@ -219,11 +220,15 @@ YouTube reports and the file named by the rule.
 
 ### The library
 
-The library window and its Sync view take each song's title, artist and
-album from its file, never from its file name. Editing a song changes those
-details in the file, renames the file by the name rule, and sends the change
-to iBroadcast. The Sync view lists every song whose title or album differs
-from its iBroadcast track, with **Use This Mac's** and **Use iBroadcast's**.
+The library window takes each song's title, artist and album from its file,
+never from its file name. Editing a song changes those details in the file,
+renames the file by the name rule, and sends the change to iBroadcast.
+
+While iBroadcast is connected, each song's card shows where it stands:
+
+- **Back Up:** the song isn't in iBroadcast yet.
+- **Mismatch:** its title or album differs from its iBroadcast track. Click it
+  to choose **Use This Mac's** or **Use iBroadcast's**.
 
 ## Settings
 
@@ -234,9 +239,9 @@ from its iBroadcast track, with **Use This Mac's** and **Use iBroadcast's**.
 | Largest video size | `video_max_height` | `0` (Best), `2160`, `1440`, `1080` or `720` |
 | File name | `name_rule` | |
 | Other folders | `library_folders` | more folders the library lists |
-| Back up songs automatically | `ibroadcast_upload` | |
-| Delete from iBroadcast too | `ibroadcast_delete` | on by default |
-| Open at login | | the app's login item |
+| Upload new songs | `ibroadcast_upload` | |
+| When you delete a song | `ibroadcast_delete`, `ibroadcast_delete_when` | deletes from iBroadcast right away by default |
+| Open at Login | | the app's login item |
 
 Settings also shows whether the Stash buttons on YouTube are on: they are once
 a YouTube page has asked Magpie about its video.
@@ -250,7 +255,7 @@ video says what happened and offers the button that helps — **Try Again**,
 failed stash: if the message starts with `Saved to`, your local file is
 already on disk.
 
-To turn backup off, switch off **Back up songs automatically** in Settings
+To turn backup off, switch off **Upload new songs** in Settings
 (`ibroadcast_upload` in `config.json`).
 
 It's on by default. Until iBroadcast is connected, each stash says
