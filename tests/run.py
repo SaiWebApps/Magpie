@@ -33,12 +33,16 @@ def prepare():
             sys.path.insert(0, str(folder))
 
 
-def test_ids(suite):
+def tests_in(suite):
     for test in suite:
         if isinstance(test, unittest.TestSuite):
-            yield from test_ids(test)
+            yield from tests_in(test)
         else:
-            yield test.id()
+            yield test
+
+
+def runs_alone(test):
+    return getattr(getattr(test, test._testMethodName, None), "runs_alone", False)
 
 
 def run_one(name):
@@ -61,9 +65,17 @@ def start_front_end(report):
 
 
 def renew_login_once():
+    """Returns False, having said why, when the person's iBroadcast trash
+    holds songs of their own, which a test's delete for good would empty."""
     import test_jobs
     test_jobs.ib_token()        # renewed here once, if it needs it
     os.environ["MAGPIE_TEST_LOGIN_READY"] = "1"     # so no worker ever renews it
+    theirs = test_jobs.not_test_songs_in_trash()
+    if theirs:
+        print(f"Tests not run: your iBroadcast trash holds {len(theirs)} song(s) of your own, such as "
+              f"“{theirs[0]}”. A test that deletes a song for good empties the whole trash. "
+              "Restore those songs or empty the trash in iBroadcast, then run the tests again.")
+    return not theirs
 
 
 def table(rows, results):
@@ -87,8 +99,8 @@ def server_row(part, results):
 
 def one(name):
     started = time.time()
-    if name.split(".")[0] != FUNCTIONAL:
-        renew_login_once()
+    if name.split(".")[0] != FUNCTIONAL and not renew_login_once():
+        return 1
     outcome = run_one(name)
     print(outcome["text"], end="")
     table([server_row(name, [outcome])], [outcome])
@@ -98,15 +110,22 @@ def one(name):
 
 def main():
     started = time.time()
-    renew_login_once()
-    ids = list(test_ids(unittest.defaultTestLoader.discover(str(HERE), top_level_dir=str(HERE))))
+    if not renew_login_once():
+        return 1
+    tests = list(tests_in(unittest.defaultTestLoader.discover(str(HERE), top_level_dir=str(HERE))))
+    alone = [t.id() for t in tests if runs_alone(t)]
+    side_by_side = [t.id() for t in tests if not runs_alone(t)]
 
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "vitest.json"
         vitest, tsc = start_front_end(report)
         results = []
         with multiprocessing.get_context("spawn").Pool(WORKERS, initializer=prepare) as pool:
-            for outcome in pool.imap_unordered(run_one, ids):
+            for outcome in pool.imap_unordered(run_one, side_by_side):
+                results.append(outcome)
+                print(outcome["text"], end="", flush=True)
+            for name in alone:
+                outcome = pool.apply(run_one, (name,))
                 results.append(outcome)
                 print(outcome["text"], end="", flush=True)
         vitest_text, _ = vitest.communicate()

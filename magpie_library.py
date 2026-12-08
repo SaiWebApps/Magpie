@@ -1139,19 +1139,17 @@ class LibraryEditor:
 
     def purge(self, records):
         """The end of the wait: held files go to the Trash, and tracks kept for
-        Undo are deleted for good. A track a song on the list is paired with
-        again is left alone. Raises IBroadcastError to be tried again later."""
+        Undo are deleted for good. A track in iBroadcast's trash stays there,
+        and a track a song on the list is paired with again is left alone.
+        Raises IBroadcastError to be tried again later."""
         from send2trash import send2trash
 
         with self.index.lock:
             claimed = {_int(i.get("ib_track_id")) for i in self.index._items()}
-        trashed = [r["ib_track_id"] for r in records if r.get("ib") == "trash" and r.get("ib_track_id")]
         waiting = [r["ib_track_id"] for r in records if r.get("ib") == "later" and r.get("ib_track_id")
                    and r["ib_track_id"] not in claimed]
-        if trashed or waiting:
-            token = self._token()
-            self.ib.empty_trash(trashed, token)
-            self.ib.delete_tracks(waiting, token)
+        if waiting:
+            self.ib.delete_tracks(waiting, self._token())
         for record in records:
             held = Path(record["held"]) if record.get("held") else None
             if held is not None and held.exists():

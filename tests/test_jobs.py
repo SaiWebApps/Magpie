@@ -110,6 +110,26 @@ def ib_delete(title, wait=0):
         time.sleep(5)
 
 
+def not_test_songs_in_trash():
+    """Titles in iBroadcast's trash that aren't a test's songs. Deleting a
+    track for good empties the whole trash, so tests must not run while
+    the person has songs of their own there."""
+    library = magpie_ibroadcast.fetch_library(ib_token())
+    tracks, trash = (magpie_ibroadcast.decode_table(library.get(name)) for name in ("tracks", "trash"))
+    trashed = {int(t) for row in trash.values() for t in (row.get("tracks") or [])}
+    trashed |= {tid for tid, row in tracks.items() if row.get("trashed")}
+    titles = [((tracks.get(tid) or {}).get("title") or f"track {tid}").strip() for tid in sorted(trashed)]
+    return [t for t in titles if not t.startswith("MagpieTest_")]
+
+
+def runs_alone(test):
+    """A test that keeps a track in iBroadcast's trash, which another test's
+    delete for good would empty: tests/run.py runs it after the others, one
+    at a time."""
+    test.runs_alone = True
+    return test
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))

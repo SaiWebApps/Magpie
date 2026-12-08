@@ -560,6 +560,11 @@ function IBroadcastTab({ settings, ib, save, onConnect, onDisconnect }: {
             onChange={(choice) => save(choice === "keep" ? { ibroadcast_delete: false }
               : { ibroadcast_delete: true, ibroadcast_delete_when: choice })} />
         </Row>
+        {(deleting === "now" || deleting === "later") && (
+          <div className="row"><span className="row-name muted">
+            iBroadcast can only delete a song by emptying its whole trash, so everything else in your iBroadcast trash is deleted too.
+          </span></div>
+        )}
       </Group>
       <ModalOverlay isOpen={asking} onOpenChange={setAsking} isDismissable className="overlay">
         <Modal className="sheet alert">

@@ -386,9 +386,9 @@ def fetch_library(token):
 # Editing the library: rename, move between albums, delete
 # ---------------------------------------------------------------------------
 #
-# update_track, trash and empty_trash are the requests iBroadcast's own web
-# editor sends (iBroadcastLibraryEditor.js and iBroadcastUI.js). update_track
-# is not in the public API reference, so every edit is confirmed afterwards
+# update_track, trash, restore and empty_trash are the requests iBroadcast's
+# own web editor sends (iBroadcastLibraryEditor.js and iBroadcastUI.js). They
+# are not in the public API reference, so every edit is confirmed afterwards
 # from a fresh library download rather than from the reply alone.
 
 def api(mode, token, **fields):
@@ -456,13 +456,18 @@ def restore_tracks(track_ids, token):
 
 
 def empty_trash(track_ids, token):
-    """Without the ids, empty_trash removes nothing."""
+    """Empties iBroadcast's whole trash, whatever ids it is given: its web
+    app sends this only from its Empty Trash button. Without ids it removes
+    nothing."""
     ids = [int(t) for t in track_ids]
     if ids:
         api("empty_trash", token, tracks=ids)
 
 
 def delete_tracks(track_ids, token):
+    """Delete tracks for good. iBroadcast has no request that deletes one
+    track for good, so this empties the whole trash, taking everything else
+    in it too."""
     trash_tracks(track_ids, token)
     empty_trash(track_ids, token)
 
