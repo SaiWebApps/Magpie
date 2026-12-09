@@ -23,7 +23,7 @@ OLD_AGENT   := $(HOME)/Library/LaunchAgents/com.magpie.stash-server.plist
 # app it opens, and the server could then not reach iBroadcast.
 OPEN_APP    := env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy -u NO_PROXY -u no_proxy open "$(APP)"
 
-.PHONY: install uninstall reinstall start stop restart status check deps app dmg release extension logs help \
+.PHONY: install uninstall reinstall start stop restart status check deps app dmg release extension safari-extension logs help \
         ibroadcast-login ibroadcast-status ibroadcast-test-login test test-fast test-ui test-live test-one test-mac userscript quit-app
 
 help: ## Show available targets
@@ -44,11 +44,11 @@ app: deps ## Build Magpie.app with the server bundled inside it
 		--distpath build/server --workpath build/pyinstaller --specpath build \
 		--add-data "$(CURDIR)/magpie.user.js:." --add-data "$(CURDIR)/stash_form.js:." --collect-all beets --collect-all mediafile --collect-all confuse --collect-data certifi \
 		--hidden-import watchdog.observers.fsevents --hidden-import send2trash.mac magpie_server.py
-	@cd "$(CURDIR)/desktop" && npm install --no-audit --no-fund --silent && npx tauri build --bundles app
+	@cd "$(CURDIR)/desktop" && npm install --no-audit --no-fund --silent && npx tauri build --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
 	@mkdir -p "$(dir $(APP_STAMP))" && touch "$(APP_STAMP)"
 	@echo "Built: $(APP_BUILT)"
 
-dmg: deps ## Build a locally signed Magpie.app and Magpie.dmg with Hardened Runtime
+dmg: deps extension ## Build a locally signed Magpie.app (with Safari extension) and Magpie.dmg with Hardened Runtime
 	@"$(VENV_PY)" -m pip install --quiet --disable-pip-version-check pyinstaller
 	@cd "$(CURDIR)" && "$(VENV)/bin/pyinstaller" --noconfirm --log-level WARN --onedir --name magpie-server \
 		--distpath build/server --workpath build/pyinstaller --specpath build \
@@ -57,7 +57,7 @@ dmg: deps ## Build a locally signed Magpie.app and Magpie.dmg with Hardened Runt
 	@NOTARIZE=0 bash "$(CURDIR)/scripts/release_macos.sh"
 	@mkdir -p "$(dir $(APP_STAMP))" && touch "$(APP_STAMP)"
 
-release: deps extension ## Build a Developer ID signed + Apple notarized Magpie.dmg and browser extension zip (uses .env.release)
+release: deps extension ## Build a Developer ID signed + Apple notarized Magpie.dmg (with Safari extension) and Chrome extension zip
 	@"$(VENV_PY)" -m pip install --quiet --disable-pip-version-check pyinstaller
 	@cd "$(CURDIR)" && "$(VENV)/bin/pyinstaller" --noconfirm --log-level WARN --onedir --name magpie-server \
 		--distpath build/server --workpath build/pyinstaller --specpath build \
@@ -158,6 +158,9 @@ extension: ## Build the Chrome/Brave/Edge/Safari MV3 browser extension into buil
 	@cp "$(CURDIR)/desktop/src-tauri/icons/32x32.png" "$(CURDIR)/desktop/src-tauri/icons/128x128.png" "$(CURDIR)/build/extension/icons/"
 	@cd "$(CURDIR)/build/extension" && zip -qr "$(CURDIR)/build/magpie-extension.zip" .
 	@echo "Built: $(CURDIR)/build/extension and $(CURDIR)/build/magpie-extension.zip"
+
+safari-extension: extension ## Build and sign the native macOS Safari Web Extension (.appex) into build/safari/
+	@bash "$(CURDIR)/scripts/build_safari_extension.sh"
 
 ibroadcast-login: ## Authorize iBroadcast backup (one time, opens a code prompt)
 	@python3 -u "$(CURDIR)/magpie_ibroadcast.py" login

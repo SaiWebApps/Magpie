@@ -91,6 +91,7 @@ describe("SettingsWindow", () => {
 
     expect(await screen.findByText("Add Stash buttons to your browser")).toBeTruthy();
     expect(screen.getByRole("button", { name: /Add to Chrome/i })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Enable in Safari/i })).toBeTruthy();
     expect(screen.queryByText(/Tampermonkey/i)).toBeNull();
   });
 });

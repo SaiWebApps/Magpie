@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Builds signed Magpie.app + Magpie.dmg (with Hardened Runtime on every nested
-# PyInstaller binary), and when NOTARIZE=1 submits to Apple Notary, staples,
-# and verifies Gatekeeper assessment.
+# Builds signed Magpie.app (with embedded Safari Web Extension when Xcode is
+# available) + Magpie.dmg with Hardened Runtime on every nested binary. When
+# NOTARIZE=1, submits to Apple Notary, staples, and verifies Gatekeeper.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -9,6 +9,7 @@ ENTITLEMENTS="$ROOT/desktop/src-tauri/Entitlements.plist"
 SERVER_DIR="$ROOT/build/server/magpie-server"
 DMG_DIR="$ROOT/desktop/src-tauri/target/release/bundle/dmg"
 APP_BUILT="$ROOT/desktop/src-tauri/target/release/bundle/macos/Magpie.app"
+SAFARI_APPEX="$ROOT/build/safari/Magpie Extension.appex"
 
 NOTARIZE="${NOTARIZE:-0}"
 
@@ -45,26 +46,59 @@ while IFS= read -r -d '' bin; do
   fi
 done < <(find "$SERVER_DIR" -type f \( -name '*.so' -o -name '*.dylib' -o -perm -111 \) -print0)
 
-echo "==> Building Magpie.app and Magpie.dmg..."
+if command -v xcodebuild >/dev/null 2>&1 && [[ -f "$ROOT/build/extension/manifest.json" ]]; then
+  APPLE_SIGNING_IDENTITY="$SIGN_ID" bash "$ROOT/scripts/build_safari_extension.sh"
+fi
+
+echo "==> Building Magpie.app..."
 export APPLE_SIGNING_IDENTITY="$SIGN_ID"
+TAURI_EXTRA=()
+if [[ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+  if [[ -f "$HOME/.tauri/magpie.key" ]]; then
+    export TAURI_SIGNING_PRIVATE_KEY="$HOME/.tauri/magpie.key"
+    export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}"
+  elif [[ "$NOTARIZE" != "1" ]]; then
+    TAURI_EXTRA=(--config '{"bundle":{"createUpdaterArtifacts":false}}')
+  fi
+fi
 cd "$ROOT/desktop"
 npm install --no-audit --no-fund --silent
-npx tauri build --bundles app,dmg
+npx tauri build --bundles app "${TAURI_EXTRA[@]}"
 
-DMG_FILE="$(ls -t "$DMG_DIR"/*.dmg | head -n 1)"
-if [[ -z "$DMG_FILE" || ! -f "$DMG_FILE" ]]; then
-  echo "ERROR: No .dmg found in $DMG_DIR" >&2
-  exit 1
+if [[ -d "$SAFARI_APPEX" ]]; then
+  echo "==> Embedding Safari Web Extension into Magpie.app/Contents/PlugIns/..."
+  mkdir -p "$APP_BUILT/Contents/PlugIns"
+  rm -rf "$APP_BUILT/Contents/PlugIns/Magpie Extension.appex"
+  cp -R "$SAFARI_APPEX" "$APP_BUILT/Contents/PlugIns/Magpie Extension.appex"
+  codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGN_ID" "$APP_BUILT"
 fi
 
 echo "==> Verifying code signature on Magpie.app..."
 codesign --verify --deep --strict "$APP_BUILT"
 
+echo "==> Packaging Magpie.dmg..."
+mkdir -p "$DMG_DIR"
+ARCH="$(uname -m)"
+DMG_FILE="$DMG_DIR/Magpie_0.1.0_${ARCH}.dmg"
+STAGING="$(mktemp -d)"
+trap 'rm -rf "$STAGING"' EXIT
+cp -R "$APP_BUILT" "$STAGING/Magpie.app"
+ln -s /Applications "$STAGING/Applications"
+rm -f "$DMG_FILE"
+hdiutil create -volname "Magpie" -srcfolder "$STAGING" -ov -format UDZO "$DMG_FILE" >/dev/null
+codesign --force --timestamp --sign "$SIGN_ID" "$DMG_FILE"
+
 if [[ "$NOTARIZE" == "1" ]]; then
-  echo "==> Validating notarization staple & Gatekeeper assessment..."
+  echo "==> Submitting Magpie.dmg to Apple Notary..."
+  if [[ -n "${APPLE_API_KEY:-}" ]]; then
+    xcrun notarytool submit "$DMG_FILE" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --wait
+  else
+    xcrun notarytool submit "$DMG_FILE" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+  fi
+  xcrun stapler staple "$DMG_FILE"
   xcrun stapler validate "$DMG_FILE"
   spctl --assess --type execute --verbose "$APP_BUILT"
   echo "RELEASE READY (notarized & stapled): $DMG_FILE"
 else
-  echo "DMG READY (locally signed, not notarized): $DMG_FILE"
+  echo "DMG READY (locally signed with Safari extension, not notarized): $DMG_FILE"
 fi

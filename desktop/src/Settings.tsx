@@ -4,7 +4,7 @@ import {
   SelectValue, Separator, Switch, Tab, TabList, TabPanel, Tabs,
 } from "react-aria-components";
 import {
-  api, ApiError, inTauri, openInBrowser, openYouTube, pickFolder, reveal, ServerStarting, setStartAtLogin, SOMETHING_WRONG,
+  api, ApiError, inTauri, openInBrowser, openSafariExtensions, openYouTube, pickFolder, reveal, ServerStarting, setStartAtLogin, SOMETHING_WRONG,
   startAtLogin, type Folder, type IBroadcastState, type RulePart, type Settings,
 } from "./api";
 import { ConnectSheet, useConnect } from "./Connect";
@@ -304,6 +304,7 @@ function SetUpSheet({ open, installed, onClose, onCheck }: {
               <p className="muted">Install the Magpie extension to see Stash buttons directly on YouTube, or browse YouTube inside Magpie with no setup.</p>
               <div className="sheet-buttons" style={{ justifyContent: "flex-start", flexWrap: "wrap", marginTop: 12 }}>
                 <Button className="btn primary" onPress={() => openInBrowser(CHROME_STORE_URL)}>Add to Chrome / Brave / Edge</Button>
+                <Button className="btn" onPress={() => openSafariExtensions()}>Enable in Safari…</Button>
                 <Button className="btn" onPress={() => openYouTube()}>Browse YouTube in Magpie</Button>
               </div>
               <p className="muted" style={{ marginTop: 12 }}><span className="spin" aria-hidden /> Waiting for YouTube…</p>

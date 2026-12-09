@@ -37,10 +37,11 @@ class ReleaseConfigTests(unittest.TestCase):
 
     @unittest.skipIf(sys.platform == "win32", "macOS release script")
     def test_release_script_has_valid_bash_syntax(self):
-        script = ROOT / "scripts" / "release_macos.sh"
-        self.assertTrue(script.is_file())
-        proc = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for rel in ("scripts/release_macos.sh", "scripts/build_safari_extension.sh"):
+            script = ROOT / rel
+            self.assertTrue(script.is_file(), rel)
+            proc = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_ci_workflow_covers_macos_linux_and_windows(self):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")

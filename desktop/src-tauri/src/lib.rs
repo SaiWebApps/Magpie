@@ -214,6 +214,22 @@ async fn open_youtube(app: AppHandle) {
     show_youtube(&app);
 }
 
+#[tauri::command]
+async fn open_safari_extensions() {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").args(["-a", "Safari"]).status();
+        let _ = Command::new("osascript")
+            .args([
+                "-e",
+                r#"tell application "Safari" to activate"#,
+                "-e",
+                r#"tell application "System Events" to keystroke "," using command down"#,
+            ])
+            .status();
+    }
+}
+
 fn server_answers() -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], PORT));
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
@@ -446,7 +462,7 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .invoke_handler(tauri::generate_handler![open_settings, open_youtube])
+        .invoke_handler(tauri::generate_handler![open_settings, open_youtube, open_safari_extensions])
         // macOS's standard app menu with Settings… in it, except ⌘Q closes the
         // window and Magpie stays in the menu bar. Quitting is in the menu bar
         // icon's menu.

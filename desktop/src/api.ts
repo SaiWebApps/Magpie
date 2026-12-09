@@ -230,6 +230,15 @@ export async function openYouTube() {
   }
 }
 
+export async function openSafariExtensions() {
+  if (inTauri) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("open_safari_extensions");
+  } else {
+    window.open("https://support.apple.com/guide/safari/use-safari-extensions-sfri32508/mac", "_blank");
+  }
+}
+
 export async function checkForUpdate(): Promise<{ version: string; install: () => Promise<void> } | null> {
   if (!inTauri) return null;
   const { check } = await import("@tauri-apps/plugin-updater");
