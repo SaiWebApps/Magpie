@@ -29,18 +29,27 @@ jobs:
           cache: npm
           cache-dependency-path: desktop/package-lock.json
 
+      - name: Install ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+
+      - name: Install ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install -y ffmpeg
+
       - name: Install Python dependencies
         run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
-
-      - name: Install Magpie bundled tools (ffmpeg/ffprobe/yt-dlp/deno)
-        run: python magpie_tools.py install
 
       - name: Run offline Python unit & local-server tests
         run: python tests/run.py --suite fast
 
       - name: Install desktop npm dependencies
         working-directory: desktop
-        run: npm ci
+        run: npm install --no-audit --no-fund
 
       - name: Run front-end UI tests & TypeScript type check
         working-directory: desktop

@@ -34,7 +34,7 @@ FIXTURE = HERE / "fixtures" / "silence.mp3"
 if os.environ.get("MAGPIE_TEST_REQUIRE_LIBRARY") and not magpie_library.AVAILABLE:
     raise RuntimeError(f"MAGPIE_TEST_REQUIRE_LIBRARY is set, but {magpie_library.MISSING_REASON}")
 
-FFMPEG = str(TOOLS["ffmpeg"])
+FFMPEG = str(TOOLS["ffmpeg"]) if TOOLS["ffmpeg"].is_file() else (shutil.which("ffmpeg") or str(TOOLS["ffmpeg"]))
 
 
 def md5(path):
