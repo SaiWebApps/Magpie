@@ -182,7 +182,6 @@ class Server:
 
     def __init__(self, tmp, ibroadcast=False, backup=None, env=None):
         self.tmp = Path(tmp)
-        self.port = free_port()
         config = self.tmp / "config.json"
         if not config.exists():
             config.write_text(json.dumps({
@@ -194,24 +193,38 @@ class Server:
             login = self.tmp / "ibroadcast-token.json"
             login.write_text(json.dumps(ib_token()))
             login.chmod(0o600)
-        full_env = dict(os.environ, MAGPIE_HOME=str(self.tmp), MAGPIE_TEST_PORT=str(self.port))
-        for key in ("MAGPIE_TEST_CONFIRM_TIMEOUT", "BEETSDIR"):
-            full_env.pop(key, None)
-        full_env.update(env or {})
-        self.proc = subprocess.Popen([sys.executable, str(SERVE)], env=full_env,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        deadline = time.time() + 20
-        while True:
-            try:
-                status, _ = self.call("GET", "/health")
-                if status == 200:
+        for attempt in range(3):
+            self.port = free_port()
+            full_env = dict(os.environ, MAGPIE_HOME=str(self.tmp), MAGPIE_TEST_PORT=str(self.port))
+            for key in ("MAGPIE_TEST_CONFIRM_TIMEOUT", "BEETSDIR"):
+                full_env.pop(key, None)
+            full_env.update(env or {})
+            self.proc = subprocess.Popen([sys.executable, str(SERVE)], env=full_env,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.time() + 20
+            started = False
+            while True:
+                try:
+                    status, _ = self.call("GET", "/health")
+                    if status == 200:
+                        started = True
+                        break
+                except OSError:
+                    pass
+                if self.proc.poll() is not None:
                     break
-            except OSError:
-                pass
-            if time.time() > deadline or self.proc.poll() is not None:
-                self.kill()
-                raise RuntimeError("test server did not start; see " + str(self.log_path))
-            time.sleep(0.1)
+                if time.time() > deadline:
+                    self.kill()
+                    break
+                time.sleep(0.1)
+            if started:
+                break
+            self.kill()
+            if attempt == 2:
+                tail = ""
+                if self.log_path.is_file():
+                    tail = "\n" + "\n".join(self.log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-20:])
+                raise RuntimeError(f"test server did not start; see {self.log_path}{tail}")
         self.token = self.call("GET", "/token")[1]["token"]
 
     @property
