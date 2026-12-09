@@ -3,6 +3,7 @@
 import json
 import plistlib
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -34,6 +35,7 @@ class ReleaseConfigTests(unittest.TestCase):
         self.assertTrue(updater.get("pubkey"))
         self.assertTrue(any("latest.json" in ep for ep in updater.get("endpoints", [])))
 
+    @unittest.skipIf(sys.platform == "win32", "macOS release script")
     def test_release_script_has_valid_bash_syntax(self):
         script = ROOT / "scripts" / "release_macos.sh"
         self.assertTrue(script.is_file())
