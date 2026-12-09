@@ -26,7 +26,11 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 const PORT: u16 = 7865;
 const SETTINGS: &str = "settings";
+const YOUTUBE: &str = "youtube";
 const TRAY: &str = "magpie";
+
+const STASH_FORM_JS: &str = include_str!("../../../stash_form.js");
+const USERSCRIPT_JS: &str = include_str!("../../../magpie.user.js");
 
 /// The login item starts the app with this argument, so it opens without its window.
 const HIDDEN_ARG: &str = "--hidden";
@@ -108,6 +112,106 @@ fn show_settings(app: &AppHandle, tab: Option<&str>) {
 #[tauri::command]
 async fn open_settings(app: AppHandle, tab: Option<String>) {
     show_settings(&app, tab.as_deref());
+}
+
+/// Built-in YouTube browser window with Magpie's Stash buttons pre-injected.
+/// Lets anyone stash directly from YouTube without installing a browser extension.
+fn youtube_init_script() -> String {
+    let shim = r#"(function () {
+  if (!/(^|\.)youtube\.com$/i.test(location.hostname)) return;
+  if (window.__MAGPIE_EMBEDDED_YT__) return;
+  window.__MAGPIE_EMBEDDED_YT__ = true;
+  window.GM_xmlhttpRequest = function (details) {
+    const controller = new AbortController();
+    const opts = {
+      method: details.method || "GET",
+      headers: details.headers || {},
+      signal: controller.signal,
+    };
+    if (details.data !== undefined && details.data !== null) {
+      opts.body = details.data;
+    }
+    fetch(details.url, opts).then(async (resp) => {
+      if (details.onreadystatechange && resp.body && resp.body.getReader) {
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let text = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          text += decoder.decode(value, { stream: true });
+          details.onreadystatechange({
+            readyState: 3,
+            status: resp.status,
+            statusText: resp.statusText,
+            responseText: text,
+          });
+        }
+        text += decoder.decode();
+        details.onreadystatechange({
+          readyState: 4,
+          status: resp.status,
+          statusText: resp.statusText,
+          responseText: text,
+        });
+        if (details.onload) {
+          details.onload({ status: resp.status, statusText: resp.statusText, responseText: text });
+        }
+      } else {
+        const text = await resp.text();
+        if (details.onreadystatechange) {
+          details.onreadystatechange({ readyState: 4, status: resp.status, statusText: resp.statusText, responseText: text });
+        }
+        if (details.onload) {
+          details.onload({ status: resp.status, statusText: resp.statusText, responseText: text });
+        }
+      }
+    }).catch((err) => {
+      if (details.onerror) details.onerror(err);
+    });
+    return { abort: () => controller.abort() };
+  };
+  function boot() {
+"#;
+    let footer = r#"
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot, { once: true });
+  } else {
+    boot();
+  }
+})();"#;
+    format!("{shim}\n{STASH_FORM_JS}\n{USERSCRIPT_JS}\n{footer}")
+}
+
+fn show_youtube(app: &AppHandle) {
+    regular(app);
+    if let Some(window) = app.get_webview_window(YOUTUBE) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        return;
+    }
+    let url = match "https://www.youtube.com/".parse() {
+        Ok(u) => WebviewUrl::External(u),
+        Err(_) => return,
+    };
+    let built = WebviewWindowBuilder::new(app, YOUTUBE, url)
+        .title("YouTube — Magpie")
+        .inner_size(1200.0, 820.0)
+        .min_inner_size(800.0, 560.0)
+        .resizable(true)
+        .center()
+        .initialization_script(youtube_init_script())
+        .build();
+    if let Err(err) = built {
+        eprintln!("could not open YouTube window: {err}");
+    }
+}
+
+#[tauri::command]
+async fn open_youtube(app: AppHandle) {
+    show_youtube(&app);
 }
 
 fn server_answers() -> bool {
@@ -333,14 +437,14 @@ pub fn run() {
                     tauri_plugin_window_state::StateFlags::all()
                         & !tauri_plugin_window_state::StateFlags::VISIBLE,
                 )
-                .with_denylist(&[SETTINGS])
+                .with_denylist(&[SETTINGS, YOUTUBE])
                 .build(),
         )
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![HIDDEN_ARG]),
         ))
-        .invoke_handler(tauri::generate_handler![open_settings])
+        .invoke_handler(tauri::generate_handler![open_settings, open_youtube])
         // macOS's standard app menu with Settings… in it, except ⌘Q closes the
         // window and Magpie stays in the menu bar. Quitting is in the menu bar
         // icon's menu.
@@ -379,7 +483,8 @@ pub fn run() {
             // The menu bar icon opens a menu, as macOS expects.
             let for_menu = downloads.clone();
             TrayIconBuilder::with_id(TRAY)
-                .icon(app.default_window_icon().cloned().expect("app icon"))
+                .icon(tauri::include_image!("icons/tray-template.png"))
+                .icon_as_template(true)
                 .tooltip("Magpie")
                 .menu(&tray_menu(app.handle(), &Downloads::default())?)
                 .show_menu_on_left_click(true)
@@ -412,6 +517,7 @@ pub fn run() {
                 to_menu_bar(window.app_handle(), "main");
             }
             WindowEvent::Destroyed if window.label() == SETTINGS => to_menu_bar(window.app_handle(), SETTINGS),
+            WindowEvent::Destroyed if window.label() == YOUTUBE => to_menu_bar(window.app_handle(), YOUTUBE),
             _ => {}
         })
         .build(tauri::generate_context!())

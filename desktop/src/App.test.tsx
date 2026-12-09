@@ -219,4 +219,43 @@ describe("App desktop interactions (two-song safety)", () => {
       true,
     );
   });
+
+  it("shows the 2-magpies empty state with Browse YouTube and Paste a Link when library is empty", async () => {
+    vi.spyOn(api, "library").mockResolvedValue({
+      available: true,
+      ibroadcast: "not_connected",
+      counts: { songs: 0, videos: 0, paired: 0, unpaired: 0, missing: 0 },
+      songs: [],
+      sync_counts: {},
+    });
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+
+    render(<App />);
+    expect(await screen.findByText("Your nest is empty")).toBeTruthy();
+    expect(screen.getByAltText(/Two playful magpies/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "▶ Browse YouTube" }));
+    expect(openSpy).toHaveBeenCalledWith("https://www.youtube.com/", "_blank");
+  });
+
+  it("opens the Stash form pre-filled when a YouTube URL is pasted anywhere", async () => {
+    const openFormSpy = vi.fn(() => ({ close: vi.fn() }));
+    (window as unknown as { MagpieStashForm: { open: typeof openFormSpy } }).MagpieStashForm = { open: openFormSpy };
+
+    render(<App />);
+    await screen.findByText("Alpha Song");
+
+    const pasteEvent = new Event("paste", { bubbles: true, cancelable: true }) as ClipboardEvent;
+    Object.defineProperty(pasteEvent, "clipboardData", {
+      value: { getData: () => "https://www.youtube.com/watch?v=jNQXAC9IVRw" },
+    });
+    window.dispatchEvent(pasteEvent);
+
+    await waitFor(() => {
+      expect(openFormSpy).toHaveBeenCalledWith(
+        expect.any(Object),
+        { url: "https://www.youtube.com/watch?v=jNQXAC9IVRw" },
+      );
+    });
+  });
 });

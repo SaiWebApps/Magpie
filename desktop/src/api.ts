@@ -221,6 +221,15 @@ export async function openInBrowser(url: string) {
   }
 }
 
+export async function openYouTube() {
+  if (inTauri) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("open_youtube");
+  } else {
+    window.open("https://www.youtube.com/", "_blank");
+  }
+}
+
 export async function reveal(path: string): Promise<boolean> {
   if (!inTauri) return false;
   try {

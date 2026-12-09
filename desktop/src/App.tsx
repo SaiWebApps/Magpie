@@ -4,10 +4,11 @@ import {
   MenuTrigger, Modal, ModalOverlay, Popover, useFilter,
 } from "react-aria-components";
 import {
-  api, ApiError, call, inTauri, openInBrowser, pickFolder, plural, reveal, ServerStarting, SOMETHING_WRONG,
+  api, ApiError, call, inTauri, openInBrowser, openYouTube, pickFolder, plural, reveal, ServerStarting, SOMETHING_WRONG,
   type Account, type Activity, type Details, type Folder, type IBroadcastState, type Job, type Library, type Queued,
   type Song, type SyncView,
 } from "./api";
+import magpiesEmpty from "./assets/magpies-empty.png";
 import {
   applySearch, buildEntries, buildItems, compareItems, DEFAULT_SORT, formatLength, ISSUES, issuesOf,
   sameToken, SORT_KEYS, suggestionsFor, tokenLabel,
@@ -115,6 +116,8 @@ export default function App() {
   const [notice, setNotice] = useState<Notice | null>(null);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [stashOpen, setStashOpen] = useState(false);
+  const [stashUrl, setStashUrl] = useState("");
+  const openStash = useCallback((url = "") => { setStashUrl(url); setStashOpen(true); }, []);
 
   const undoRef = useRef<() => void>(() => {});
   const watched = useRef<Map<string, Watch>>(new Map());
@@ -483,10 +486,26 @@ export default function App() {
       request: (method, path, body) => call(method, path, body),
       chooseFolder: inTauri ? () => pickFolder("Save to") : null,
       onStashed: () => { loadJobs(); },
-      onClose: () => setStashOpen(false),
-    }, { url: "" });
+      onClose: () => { setStashOpen(false); setStashUrl(""); },
+    }, { url: stashUrl });
     return () => form.close();
-  }, [stashOpen, loadJobs]);
+  }, [stashOpen, stashUrl, loadJobs]);
+
+  // Pasting a YouTube link anywhere in the window opens the Stash form pre-filled.
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const typing = !!target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+      if (typing || stashOpen || !!confirm || connectOpen || editing) return;
+      const pasted = e.clipboardData?.getData("text")?.trim() || "";
+      if (/^https?:\/\/(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\//i.test(pasted)) {
+        e.preventDefault();
+        openStash(pasted);
+      }
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [stashOpen, confirm, connectOpen, editing, openStash]);
 
   const locateFolder = useCallback(async (path: string) => {
     const folder = folders.find((f) => f.path === path);
@@ -859,7 +878,10 @@ export default function App() {
           <SearchBar inputRef={searchRef} text={text} onText={setText} tokens={tokens} onTokens={setTokens}
             sort={sort} onSort={setSort} items={items} folders={folders} account={account}
             showConnect={!!ib && account !== "connected"} onConnect={connect} />
-          <Button className="stash" aria-label="Stash" onPress={() => setStashOpen(true)}>{PLUS}</Button>
+          <Button className="stash" aria-label="Stash" onPress={() => openStash("")}>{PLUS}</Button>
+          <Button className="yt-btn glass" aria-label="Browse YouTube" onPress={() => openYouTube()}>
+            <span className="yt-play" aria-hidden>▶</span>YouTube
+          </Button>
         </div>
         <div className="spacer" data-tauri-drag-region />
         <div className="cap glass">
@@ -881,7 +903,23 @@ export default function App() {
         {library && !library.available && <div className="empty"><p>{library.reason}</p><Button className="btn" onPress={() => loadLibrary()}>Try Again</Button></div>}
         {library?.available && items.length === 0 && !dropping && (
           <div className="empty">
-            {library.scanning ? <span className="spin" aria-hidden /> : <Button className="btn primary" onPress={() => setStashOpen(true)}>Stash</Button>}
+            {library.scanning ? <span className="spin" aria-hidden /> : (
+              <div className="empty-nest">
+                <div className="nest-art">
+                  <img src={magpiesEmpty} alt="Two playful magpies perched on a branch with a golden music note" />
+                </div>
+                <h2>Your nest is empty</h2>
+                <p className="muted">Browse YouTube right inside Magpie, or paste (⌘V) or drop any YouTube link here to stash your first song.</p>
+                <div className="nest-actions">
+                  <Button className="btn primary" onPress={() => openYouTube()}>▶ Browse YouTube</Button>
+                  <Button className="btn" onPress={() => openStash("")}>Paste a Link…</Button>
+                </div>
+                <p className="nest-hint dim-text">
+                  Want Stash buttons in your browser too?{" "}
+                  <Button className="link" onPress={() => openSettings()}>Set Up…</Button>
+                </p>
+              </div>
+            )}
           </div>
         )}
         {(ready || dropping) && (
