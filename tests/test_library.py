@@ -10,6 +10,7 @@ iBroadcast test account (tests/ibroadcast_login.py): every track a test needs
 is a real upload, deleted when the test ends.
 """
 
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -26,7 +27,7 @@ sys.path.insert(0, str(HERE.parent))
 import magpie_ibroadcast  # noqa: E402
 import magpie_library  # noqa: E402
 import magpie_tags  # noqa: E402
-from test_jobs import RUN, TOOLS, ZOO, ServerTestCase, ib_delete, ib_listed, ib_token, ib_tracks, runs_alone  # noqa: E402
+from test_jobs import RUN, TOOLS, ZOO, ServerTestCase, ib_delete, ib_listed, ib_token, ib_tracks, ibroadcast_trash  # noqa: E402
 
 FIXTURE = HERE / "fixtures" / "silence.mp3"
 
@@ -81,6 +82,15 @@ class SongIndexTests(unittest.TestCase):
         stats = self.index.scan([self.music])
         self.assertEqual((stats["added"], stats["moved"], stats["songs"]), (0, 1, 3))
         self.assertEqual(self.by_name()["B_Renamed"]["id"], old["id"])
+
+    def test_pairing_skips_a_trashed_only_match_and_pairs_an_active_match(self):
+        library = {"tracks": {"map": {"title": 0, "trashed": 1},
+                              "101": ["A_One", True], "102": ["B_Two", False]}}
+        self.index.scan([self.music])
+        self.index.pair(library, set())
+        songs = self.by_name()
+        self.assertEqual((songs["A_One"]["pair_state"], songs["A_One"]["ib_track_id"]), ("unpaired", 0))
+        self.assertEqual((songs["B_Two"]["pair_state"], songs["B_Two"]["ib_track_id"]), ("paired", 102))
 
     def test_missing_file_stays_listed(self):
         self.index.scan([self.music])
@@ -317,11 +327,12 @@ ALBUM_TITLE = [{"field": "album"}, {"text": "_"}, {"field": "title"}]
 ARTIST = "MagpieTest"
 
 
-def remote(tid, trashed=False):
+def remote(tid, trashed=False, *, library=None):
     """A track as iBroadcast shows it now: title, album, artist, track number,
     plays and whether it's in the trash; None when it's gone. iBroadcast lists
     a trashed track in its trash, and not always among its tracks too."""
-    library = magpie_ibroadcast.fetch_library(ib_token())
+    if library is None:
+        library = magpie_ibroadcast.fetch_library(ib_token())
     tracks, albums, artists, trash = (magpie_ibroadcast.decode_table(library.get(name))
                                       for name in ("tracks", "albums", "artists", "trash"))
     in_trash = {int(t) for row in trash.values() for t in (row.get("tracks") or [])}
@@ -341,6 +352,7 @@ def names_in(table):
     return {(row.get("name") or "").strip() for row in magpie_ibroadcast.decode_table(library.get(table)).values()}
 
 
+@ibroadcast_trash()
 def delete_track(tid):
     if remote(tid, trashed=True) is not None:
         magpie_ibroadcast.delete_tracks([tid], ib_token())
@@ -358,6 +370,9 @@ class EditorTests(unittest.TestCase):
     def setUp(self):
         import send2trash
         import magpie_server
+        # Acquire the trash lock just before use, but release it only after
+        # every track cleanup registered by this test (unittest uses LIFO).
+        self.trash_access = self.enterContext(ExitStack())
         self.tmp = Path(tempfile.mkdtemp(prefix="magpie-editor-"))
         os.environ["BEETSDIR"] = str(self.tmp / "beets")
         self.music, self.trash, self.elsewhere = self.tmp / "music", self.tmp / "Trash", self.tmp / "elsewhere"
@@ -482,15 +497,30 @@ class EditorTests(unittest.TestCase):
         # C's track has C's title and other bytes; so does one in the trash.
         tc = self.sent(self.song_file("C", album=f"{RUN} Elsewhere", folder=self.elsewhere))
         trashed = self.sent(self.song_file("C", album=f"{RUN} Trashed", folder=self.folder("trashed")))
-        magpie_ibroadcast.trash_tracks([trashed], ib_token())
+        only = self.song_file("Trash_Only")
+        only_tid = self.sent(self.song_file("Trash_Only", album=f"{RUN} Different bytes", folder=self.elsewhere))
+        self.assertEqual(ib_tracks(only.stem), [only_tid], "expected exactly one live track with this title")
+        token = ib_token()
         self.in_checksum_list(a, b)
+        self.trash_access.enter_context(ibroadcast_trash())
+        print("\nChecking live pairing with exclusive access to the iBroadcast test trash.", flush=True)
+        magpie_ibroadcast.trash_tracks([trashed, only_tid], token)
         self.index.scan([self.music])
-        counts = self.pair_now()
+        checksums = magpie_ibroadcast.library_md5s(token)
+        library = magpie_ibroadcast.fetch_library(token)
+        for tid in (trashed, only_tid):
+            entry = remote(tid, trashed=True, library=library)
+            self.assertIsNotNone(entry, f"track {tid} vanished before pairing")
+            self.assertTrue(entry["trashed"], f"track {tid} is still active")
+        counts = self.index.pair(library, checksums)
         songs = self.by_name()
         self.assertEqual(songs[a.stem]["ib_track_id"], ta)    # checksum + title + size
         self.assertEqual(songs[b.stem]["ib_track_id"], tb)    # checksum + size alone
         self.assertEqual(songs[c.stem]["ib_track_id"], tc)    # title alone; the trashed one ignored
+        self.assertEqual((songs[only.stem]["pair_state"], songs[only.stem]["ib_track_id"]), ("unpaired", 0))
         self.assertEqual(counts["paired"], 3)
+        print(f"\nLive pairing: track {only_tid} was in the trash and its only local match stayed unpaired; "
+              f"the active same-title track {tc} paired while trashed track {trashed} was ignored.", flush=True)
 
     def test_videos_are_listed_but_never_paired(self):
         clip = self.music / f"{RUN}_Clip.mp4"
@@ -607,6 +637,7 @@ class EditorTests(unittest.TestCase):
         item["source_url"] = ZOO
         item.store()
         held = []
+        self.trash_access.enter_context(ibroadcast_trash())
         result = self.editor.delete([item.id], on_held=held.append)
         self.assertTrue(result[item.id]["deleted"])
         record = result[item.id]["record"]
@@ -628,35 +659,35 @@ class EditorTests(unittest.TestCase):
         self.assertNotEqual(song["ib_track_id"], tid)
         self.assertEqual(remote(song["ib_track_id"])["title"], path.stem)
 
-    @runs_alone
     def test_deleting_for_good_empties_the_whole_trash(self):
         """iBroadcast has no way to delete one track for good, so deleting
         one empties the trash; the Settings window says so."""
         other = self.sent(self.song_file("Also_In_Trash", folder=self.elsewhere))
         gone = self.sent(self.song_file("Deleted_For_Good", folder=self.folder("other")))
+        self.trash_access.enter_context(ibroadcast_trash())
         magpie_ibroadcast.trash_tracks([other], ib_token())
         self.assertTrue(remote(other, trashed=True)["trashed"])
         magpie_ibroadcast.delete_tracks([gone], ib_token())
         self.assertIsNone(remote(gone, trashed=True))
         self.assertIsNone(remote(other, trashed=True))
 
-    @runs_alone
     def test_the_end_of_the_wait_leaves_a_trashed_track_in_the_trash(self):
         path = self.song_file("Stays_Trashed", album=f"{RUN} Bin")
         tid = self.sent(path)
         item = self.paired(path, tid)
         self.editor.delete_when = lambda: "trash"
+        self.trash_access.enter_context(ibroadcast_trash())
         record = self.editor.delete([item.id])[item.id]["record"]
         self.editor.purge([record])
         self.assertTrue(remote(tid, trashed=True)["trashed"])
         self.assertTrue((self.trash / path.name).is_file())
 
-    @runs_alone
     def test_delete_to_ibroadcasts_trash_and_undo_brings_back_the_same_track(self):
         path = self.song_file("SnowPlane", album=f"{RUN} Bond")
         tid = self.sent(path)
         item = self.paired(path, tid)
         self.editor.delete_when = lambda: "trash"
+        self.trash_access.enter_context(ibroadcast_trash())
         record = self.editor.delete([item.id])[item.id]["record"]
         self.assertTrue(remote(tid, trashed=True)["trashed"])
         self.assertNotIn(tid, self.only_in_ibroadcast())
@@ -670,6 +701,7 @@ class EditorTests(unittest.TestCase):
         tid = self.sent(path)
         item = self.paired(path, tid)
         self.editor.delete_when = lambda: "later"
+        self.trash_access.enter_context(ibroadcast_trash())
         record = self.editor.delete([item.id])[item.id]["record"]
         self.assertFalse(remote(tid)["trashed"])
         self.editor.held_tracks = lambda: {tid}
@@ -685,6 +717,7 @@ class EditorTests(unittest.TestCase):
         tid = self.sent(path)
         item = self.paired(path, tid)
         self.editor.delete_when = lambda: "later"
+        self.trash_access.enter_context(ibroadcast_trash())
         record = self.editor.delete([item.id])[item.id]["record"]
         self.assertEqual(self.editor.restore([record]), {0: {"ok": True}})
         song = self.index.song(self.index.find(path))
@@ -694,17 +727,18 @@ class EditorTests(unittest.TestCase):
     def test_undo_never_overwrites_a_new_file_with_the_same_name(self):
         path = self.song_file("Same")
         item = self.paired(path, self.sent(path))
+        self.trash_access.enter_context(ibroadcast_trash())
         record = self.editor.delete([item.id])[item.id]["record"]
         shutil.copy(FIXTURE, path)
         outcome = self.editor.restore([record])[0]
         self.assertFalse(outcome["ok"])
         self.assertTrue(self.held_file(path.name).is_file())
 
-    @runs_alone
     def test_deleting_a_track_only_in_ibroadcast_follows_the_setting(self):
         path = self.song_file("Trash_Me", folder=self.elsewhere)
         tid = self.sent(path)
         self.editor.delete_when = lambda: "trash"
+        self.trash_access.enter_context(ibroadcast_trash())
         result = self.editor.apply("delete_remote", [tid])
         self.assertTrue(result[tid]["deleted"])
         self.assertEqual(result[tid]["record"]["name"], path.stem)
@@ -717,6 +751,7 @@ class EditorTests(unittest.TestCase):
         tid = self.sent(path)
         item = self.paired(path, tid)
         self.editor.delete_remote = lambda: False
+        self.trash_access.enter_context(ibroadcast_trash())
         self.assertTrue(self.editor.delete([item.id])[item.id]["deleted"])
         self.assertTrue(self.held_file(path.name).is_file())
         self.assertFalse(remote(tid)["trashed"])
@@ -731,6 +766,7 @@ class EditorTests(unittest.TestCase):
         tid = self.sent(path)
         item = self.paired(path, tid)
         self.refused_login()
+        self.trash_access.enter_context(ibroadcast_trash())
         result = self.editor.delete([item.id])
         self.assertFalse(result[item.id]["deleted"])
         self.assertEqual(self.index.song(self.index.get(item.id))["ib_state"], "failed")
@@ -745,6 +781,7 @@ class EditorTests(unittest.TestCase):
         tid = self.sent(path)
         item = self.paired(path, tid)
         self.refused_login()
+        self.trash_access.enter_context(ibroadcast_trash())
         record = self.editor.delete([item.id])[item.id]["record"]
         self.login(ib_token())
         self.assertEqual(self.editor.restore([record]), {0: {"ok": True}})

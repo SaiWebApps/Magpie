@@ -9,6 +9,8 @@ account (tests/ibroadcast_login.py); each test deletes the tracks it sent.
 """
 
 import hashlib
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 import http.client
 import json
 import os
@@ -57,20 +59,18 @@ TOOLS = magpie_tools.tool_paths(APP_DIRS.bin)
 # only ever finds, and deletes, its own; tests running side by side each have
 # their own.
 RUN = f"MagpieTest_{time.strftime('%m%d_%H%M%S')}_{os.getpid()}"
-_login = {}
+verified_login = {}
 # Code run inside a test process must never fall back to the app's own login,
 # such as a backup still running after its test put the paths back.
 magpie_ibroadcast.TOKEN_PATH = Path(tempfile.gettempdir()) / f"{RUN}-no-login" / "ibroadcast-token.json"
 
 
 def ib_token():
-    """The test account's iBroadcast login (tests/ibroadcast_login.py). Tests
-    running side by side (MAGPIE_TEST_LOGIN_READY, set by tests/run.py once it
-    has renewed it) only read it: renewing it in two places at once leaves only
-    one of the two logins working."""
-    if not _login:
-        _login.update(ibroadcast_login.load(renew=not os.environ.get("MAGPIE_TEST_LOGIN_READY")))
-    return dict(_login)
+    """Workers use the exact token checked by the parent. Standalone tests
+    verify their own token before giving it to a helper or isolated server."""
+    if not verified_login:
+        verified_login.update(ibroadcast_login.load())
+    return dict(verified_login)
 
 
 def ib_tracks(title, trashed=False):
@@ -87,20 +87,47 @@ def ib_listed(title):
     return ids
 
 
+TRASH_LOCK = APP_DIRS.cache / "tests" / "ibroadcast-trash.sqlite3"
+_holding_trash = ContextVar("holding_ibroadcast_trash", default=False)
+
+
+@contextmanager
+def ibroadcast_trash():
+    """Only one local test process may rely on or empty the account trash.
+
+    An SQLite writer lock also covers simultaneous make test-one runs. Closing
+    the connection (including on process exit) releases it. The database stores
+    no credentials or music. Nested cleanup uses the lock the test already owns.
+    """
+    if _holding_trash.get():
+        yield
+        return
+    TRASH_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(TRASH_LOCK, timeout=600)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        held = _holding_trash.set(True)
+        try:
+            yield
+        finally:
+            _holding_trash.reset(held)
+
+
 def ib_delete(title, wait=0):
     """Delete every track titled exactly title, trashed or not, waiting up to
     wait seconds for one to appear."""
     deadline = time.time() + wait
     while True:
-        ids = ib_tracks(title, trashed=True)
-        if ids:
-            magpie_ibroadcast.delete_tracks(ids, ib_token())
-            print(f"\n  iBroadcast: deleted {title} (track {', '.join(map(str, ids))})", end="")
+        with ibroadcast_trash():
+            ids = ib_tracks(title, trashed=True)
+            if ids:
+                magpie_ibroadcast.delete_tracks(ids, ib_token())
+                print(f"\n  iBroadcast: deleted {title} (track {', '.join(map(str, ids))})", end="")
         if ids or time.time() >= deadline:
             return
         time.sleep(5)
 
 
+@ibroadcast_trash()
 def not_test_songs_in_trash():
     """Titles in iBroadcast's trash that aren't a test's songs. Deleting a
     track for good empties the whole trash, so tests must not run while
@@ -111,14 +138,6 @@ def not_test_songs_in_trash():
     trashed |= {tid for tid, row in tracks.items() if row.get("trashed")}
     titles = [((tracks.get(tid) or {}).get("title") or f"track {tid}").strip() for tid in sorted(trashed)]
     return [t for t in titles if not t.startswith("MagpieTest_")]
-
-
-def runs_alone(test):
-    """A test that keeps a track in iBroadcast's trash, which another test's
-    delete for good would empty: tests/run.py runs it after the others, one
-    at a time."""
-    test.runs_alone = True
-    return test
 
 
 def free_port():
@@ -240,13 +259,16 @@ class Server:
         conn.close()
         return messages
 
-    def wait_for(self, job_id, predicate, seconds=900):
+    def wait_for(self, job_id, predicate, seconds=900, stop_on_failed=True):
         deadline = time.time() + seconds
         job = None
         while time.time() < deadline:
             status, job = self.call("GET", f"/jobs/{job_id}")
-            if status == 200 and predicate(job):
-                return job
+            if status == 200:
+                if predicate(job):
+                    return job
+                if stop_on_failed and job.get("state") == "failed":
+                    raise AssertionError(f"job {job_id} failed before reaching expected state: {job}")
             time.sleep(0.1)
         raise AssertionError(f"job {job_id} never reached the expected state; last: {job}")
 

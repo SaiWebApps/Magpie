@@ -32,7 +32,14 @@ and no app code added for tests. A test reads this machine's setup from the app 
 where it is installed) and changes only what it created.
 
 Live iBroadcast tests use a test account, never the app's login: `IBROADCAST_TEST_*` environment
-variables or `.env.test` (see `.env.test.example`), set up with `make ibroadcast-test-login`.
+variables or `.env.test` (see `.env.test.example`). The runner checks iBroadcast's account ID
+against `IBROADCAST_TEST_EXPECTED_USER_ID` before accessing music and passes the verified
+credential to its workers. First-time authorization uses `make ibroadcast-test-login`.
+
+Deleting one iBroadcast track permanently empties the account's entire trash. In live tests,
+hold `ibroadcast_trash()` from the first trash operation through assertions and cleanup.
+`ib_delete` and `delete_track` take the same lock for upload cleanup. The lock coordinates
+processes on one machine; simultaneous runs on separate machines need separate test accounts.
 
 ## UI
 Build the design the user asked for. To build a different one, describe it and get a yes first.

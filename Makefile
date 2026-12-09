@@ -1,3 +1,4 @@
+export PATH := /opt/homebrew/bin:/usr/local/bin:$(PATH)
 SERVER      := $(CURDIR)/magpie_server.py
 MAGPIE_LOG  := $(HOME)/Library/Logs/Magpie/magpie.log
 DATA_DIR    := $(HOME)/Library/Application Support/Magpie
@@ -23,7 +24,7 @@ OLD_AGENT   := $(HOME)/Library/LaunchAgents/com.magpie.stash-server.plist
 OPEN_APP    := env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy -u NO_PROXY -u no_proxy open "$(APP)"
 
 .PHONY: install uninstall reinstall start stop restart status check deps app logs help \
-        ibroadcast-login ibroadcast-status ibroadcast-test-login test test-one test-mac userscript quit-app
+        ibroadcast-login ibroadcast-status ibroadcast-test-login test test-fast test-ui test-live test-one test-mac userscript quit-app
 
 help: ## Show available targets
 	@grep -E '^[a-z].*:.*##' $(MAKEFILE_LIST) | sed 's/:.*## /\t/' | column -t -s '	'
@@ -109,12 +110,23 @@ test-mac: deps $(APP_STAMP)
 	@test -d "$(APP_BUILT)" || $(MAKE) --no-print-directory app
 	@"$(VENV_PY)" "$(CURDIR)/tests/click_test_mac.py"
 
-test: check deps test-mac ## Run every test: the server, Magpie on a clean Mac, the app's code and its type check
+test-fast: deps ## Run offline unit and local-server tests (no internet, no iBroadcast, no VM)
+	@"$(VENV_PY)" "$(CURDIR)/tests/run.py" --suite fast
+
+test-ui: ## Run front-end UI unit tests and TypeScript type check
+	@cd "$(CURDIR)/desktop" && npm install --no-audit --no-fund --silent
+	@"$(VENV_PY)" "$(CURDIR)/tests/run.py" --suite ui
+
+test-live: check deps test-mac ## Run live YouTube, iBroadcast, and clean-Mac functional tests
+	@"$(VENV_PY)" "$(CURDIR)/tests/run.py" --suite live
+
+test: check deps test-mac ## Run every test: offline, UI, live YouTube/iBroadcast, and clean Mac
 	@cd "$(CURDIR)/desktop" && npm install --no-audit --no-fund --silent
 	@"$(VENV_PY)" "$(CURDIR)/tests/run.py"
 
-test-one: check deps test-mac ## Run one test, a class or a file of tests: make test-one TEST=test_functional
+test-one: deps ## Run one test, class, or file with only its required prerequisites: make test-one TEST=...
 	@test -n "$(TEST)" || { echo "  Name the test: make test-one TEST=<module>[.<Class>[.<test>]]"; exit 1; }
+	@case "$(TEST)" in test_functional*) $(MAKE) --no-print-directory check test-mac ;; esac
 	@"$(VENV_PY)" "$(CURDIR)/tests/run.py" "$(TEST)"
 
 userscript: deps ## Put Magpie's buttons on YouTube: install magpie.user.js in the browser's Tampermonkey, delete any other Magpie script

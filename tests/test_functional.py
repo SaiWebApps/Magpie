@@ -242,6 +242,84 @@ class FunctionalTests(unittest.TestCase):
                                    f"-show_entries format=duration -of csv=p=0 '{song['path']}'").stdout.strip())
             self.assertAlmostEqual(seconds, 19, delta=3)
             test_mac.say(f"the only file in {music} is {song['path']}, {seconds:.0f} s of audio")
+
+            # Verify the stashed song card actually appears in Magpie's window.
+            def wait_for_text(text, seconds=25):
+                deadline = time.time() + seconds
+                while True:
+                    items = holds()
+                    for item in items:
+                        if item.startswith(f"static text {text} of "):
+                            return reference(item)
+                    if time.time() > deadline:
+                        texts = [i for i in items if i.startswith("static text ")][:20]
+                        self.fail(f"song card text {text!r} never appeared in Magpie's window within {seconds} s; "
+                                  f"saw static texts: {texts}; {evidence()}")
+                    time.sleep(1)
+
+            wait_for_text(ZOO_TITLE, 25)
+            test_mac.say(f"Magpie's window displays the saved song card {ZOO_TITLE!r}")
+
+            # Add a second distinguishable song in the same folder, verify both appear,
+            # cancel a deletion (both survive), delete the second (first stays), then Undo.
+            second_name = "Magpie Second Song"
+            second_path = f"{music}/{second_name}.mp3"
+            mac.sh("\"$HOME/Library/Application Support/Magpie/bin/ffmpeg\" -y -v error "
+                   f"-i '{song['path']}' -c copy -metadata title='{second_name}' '{second_path}'")
+            deadline = time.time() + 30
+            while len(ask("/library", token)["songs"]) < 2:
+                if time.time() > deadline:
+                    self.fail(f"second song never appeared in /library; {evidence()}")
+                time.sleep(1)
+            second_card = wait_for_text(second_name, 25)
+            test_mac.say(f"both {ZOO_TITLE!r} and {second_name!r} are visible in Magpie's window")
+
+            # Select the second song and press Cmd+Backspace -> Cancel keeps both songs.
+            do("set frontmost to true")
+            do(f"click {second_card}")
+            do("key code 51 using command down")
+            cancel_btn = wait_for("button", "Cancel", 15)
+            do(f"click {cancel_btn}")
+            time.sleep(1)
+            self.assertEqual(len(ask("/library", token)["songs"]), 2, "Cancel deleted a song")
+            self.assertEqual(len(mac.sh(f"find '{music}' -not -path '*/.*' -type f").stdout.strip().splitlines()), 2)
+            test_mac.say("Cancel kept both songs on disk and in the library")
+
+            # Press Cmd+Backspace again -> Delete removes only the second song.
+            do("key code 51 using command down")
+            delete_btn = wait_for("button", "Delete", 15)
+            do(f"click {delete_btn}")
+            deadline = time.time() + 25
+            while True:
+                remaining = ask("/library", token)["songs"]
+                if len(remaining) == 1:
+                    break
+                if time.time() > deadline:
+                    self.fail(f"expected 1 song after Delete, got {remaining}; {evidence()}")
+                time.sleep(1)
+            self.assertEqual(remaining[0]["name"], ZOO_TITLE, "Delete removed the wrong song")
+            files_after_delete = mac.sh(f"find '{music}' -not -path '*/.*' -type f").stdout.strip().splitlines()
+            self.assertEqual(files_after_delete, [song["path"]])
+            test_mac.say(f"Delete removed only {second_name!r}; {ZOO_TITLE!r} stayed untouched")
+
+            # Open Activity and click Undo -> second song and its file return.
+            activity_btn = wait_for("button", "Activity", 15)
+            do(f"click {activity_btn}")
+            undo_btn = wait_for("button", "Undo", 15)
+            do(f"click {undo_btn}")
+            deadline = time.time() + 25
+            while True:
+                restored = ask("/library", token)["songs"]
+                if len(restored) == 2:
+                    break
+                if time.time() > deadline:
+                    self.fail(f"Undo did not restore {second_name!r} within 25 s; {evidence()}")
+                time.sleep(1)
+            restored_names = {s["name"] for s in restored}
+            self.assertEqual(restored_names, {ZOO_TITLE, second_name})
+            files_after_undo = sorted(mac.sh(f"find '{music}' -not -path '*/.*' -type f").stdout.strip().splitlines())
+            self.assertEqual(files_after_undo, sorted([song["path"], second_path]))
+            test_mac.say(f"Undo restored {second_name!r} and its file; both songs are back")
         self.assertNotIn(test_mac.RUN, test_mac.machines())
         test_mac.say(f"{test_mac.RUN} is deleted after {time.time() - started:.0f} s")
 
