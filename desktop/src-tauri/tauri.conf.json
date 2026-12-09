@@ -36,6 +36,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": [
       "app"
     ],
@@ -54,6 +55,14 @@
     },
     "resources": {
       "../../build/server/magpie-server/": "server/magpie-server/"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQ2RkZGRUY1RDgyQUJFQjAKUldTd3Zpclk5ZjcvMXJkc1ZZbXBKK0NZTWtidURuYkNuQXhQdGxXRnYyUFZWUXZNNml6Sk1hRGoK",
+      "endpoints": [
+        "https://github.com/SaiWebApps/Magpie/releases/latest/download/latest.json"
+      ]
     }
   }
 }

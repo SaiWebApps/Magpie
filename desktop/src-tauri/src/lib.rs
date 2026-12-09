@@ -444,6 +444,8 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![HIDDEN_ARG]),
         ))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![open_settings, open_youtube])
         // macOS's standard app menu with Settings… in it, except ⌘Q closes the
         // window and Magpie stays in the menu bar. Quitting is in the menu bar
@@ -457,9 +459,10 @@ pub fn run() {
                     app_menu.remove_at(items.len() - 1)?;
                     app_menu.append(&MenuItem::with_id(handle, "close-window", "Close Window", true, Some("CmdOrCtrl+Q"))?)?;
                 }
-                // About Magpie, a line, then Settings…, as in every Mac app.
-                app_menu.insert(&MenuItem::with_id(handle, "settings", "Settings…", true, Some("CmdOrCtrl+,"))?, 2)?;
-                app_menu.insert(&PredefinedMenuItem::separator(handle)?, 3)?;
+                // About Magpie, Check for Updates…, a line, then Settings…, as in every Mac app.
+                app_menu.insert(&MenuItem::with_id(handle, "check-updates", "Check for Updates…", true, None::<&str>)?, 1)?;
+                app_menu.insert(&MenuItem::with_id(handle, "settings", "Settings…", true, Some("CmdOrCtrl+,"))?, 3)?;
+                app_menu.insert(&PredefinedMenuItem::separator(handle)?, 4)?;
             }
             Ok(menu)
         })
@@ -492,6 +495,10 @@ pub fn run() {
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "open" | "open-failed" => show_main(app),
                     "settings" => show_settings(app, None),
+                    "check-updates" => {
+                        show_main(app);
+                        let _ = app.emit_to("main", "check-updates", ());
+                    }
                     "quit" => {
                         let now = for_menu.lock().unwrap().clone();
                         quit(app, &now);

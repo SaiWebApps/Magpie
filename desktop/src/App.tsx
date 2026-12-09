@@ -4,7 +4,7 @@ import {
   MenuTrigger, Modal, ModalOverlay, Popover, useFilter,
 } from "react-aria-components";
 import {
-  api, ApiError, call, inTauri, openInBrowser, openYouTube, pickFolder, plural, reveal, ServerStarting, SOMETHING_WRONG,
+  api, ApiError, call, checkForUpdate, inTauri, openInBrowser, openYouTube, pickFolder, plural, reveal, ServerStarting, SOMETHING_WRONG,
   type Account, type Activity, type Details, type Folder, type IBroadcastState, type Job, type Library, type Queued,
   type Song, type SyncView,
 } from "./api";
@@ -506,6 +506,40 @@ export default function App() {
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
   }, [stashOpen, confirm, connectOpen, editing, openStash]);
+
+  // Silent background update check on startup + manual "Check for Updates…" menu item.
+  const runUpdateCheck = useCallback(async (manual: boolean) => {
+    try {
+      const update = await checkForUpdate();
+      if (update) {
+        setNotice({
+          tone: "info",
+          text: `Magpie ${update.version} is available`,
+          actions: [{
+            label: "Update & Restart",
+            run: () => {
+              setNotice({ tone: "info", text: `Downloading Magpie ${update.version}…` });
+              update.install().catch(() => setNotice({ tone: "error", text: "Could not install the update. Try again later." }));
+            },
+          }],
+        });
+      } else if (manual) {
+        setNotice({ tone: "info", text: "Magpie is up to date" });
+      }
+    } catch {
+      if (manual) setNotice({ tone: "error", text: "Couldn't check for updates right now." });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!inTauri) return;
+    const timer = setTimeout(() => runUpdateCheck(false), 8000);
+    let stop: (() => void) | undefined;
+    import("@tauri-apps/api/event").then(({ listen }) =>
+      listen("check-updates", () => runUpdateCheck(true)),
+    ).then((unlisten) => { stop = unlisten; });
+    return () => { clearTimeout(timer); stop?.(); };
+  }, [runUpdateCheck]);
 
   const locateFolder = useCallback(async (path: string) => {
     const folder = folders.find((f) => f.path === path);

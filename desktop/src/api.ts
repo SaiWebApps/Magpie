@@ -230,6 +230,21 @@ export async function openYouTube() {
   }
 }
 
+export async function checkForUpdate(): Promise<{ version: string; install: () => Promise<void> } | null> {
+  if (!inTauri) return null;
+  const { check } = await import("@tauri-apps/plugin-updater");
+  const update = await check();
+  if (!update) return null;
+  return {
+    version: update.version,
+    install: async () => {
+      await update.downloadAndInstall();
+      const { relaunch } = await import("@tauri-apps/plugin-process");
+      await relaunch();
+    },
+  };
+}
+
 export async function reveal(path: string): Promise<boolean> {
   if (!inTauri) return false;
   try {

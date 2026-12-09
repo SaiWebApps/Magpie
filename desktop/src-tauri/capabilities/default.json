@@ -16,6 +16,8 @@
     "opener:allow-reveal-item-in-dir",
     "window-state:default",
     "autostart:default",
+    "updater:default",
+    "process:allow-restart",
     {
       "identifier": "opener:allow-open-url",
       "allow": [

@@ -29,9 +29,19 @@ class ReleaseConfigTests(unittest.TestCase):
         macos = conf["bundle"]["macOS"]
         self.assertEqual(macos.get("entitlements"), "Entitlements.plist")
         self.assertIs(macos.get("hardenedRuntime"), True)
+        self.assertIs(conf["bundle"].get("createUpdaterArtifacts"), True)
+        updater = conf.get("plugins", {}).get("updater", {})
+        self.assertTrue(updater.get("pubkey"))
+        self.assertTrue(any("latest.json" in ep for ep in updater.get("endpoints", [])))
 
     def test_release_script_has_valid_bash_syntax(self):
         script = ROOT / "scripts" / "release_macos.sh"
         self.assertTrue(script.is_file())
         proc = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_ci_workflow_covers_macos_linux_and_windows(self):
+        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        for os_name in ("macos-latest", "ubuntu-latest", "windows-latest"):
+            self.assertIn(os_name, ci)
+        self.assertIn("tests/run.py --suite fast", ci)
