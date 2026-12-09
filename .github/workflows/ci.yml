@@ -53,16 +53,12 @@ jobs:
         working-directory: desktop
         run: npx vitest run && npx tsc --noEmit
 
-  rust-check-macos:
-    name: Rust check (macOS)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Rust
+      - name: Set up Rust (macOS)
+        if: runner.os == 'macOS'
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Check Tauri crate
+      - name: Check Tauri crate (macOS)
+        if: runner.os == 'macOS'
         run: |
           mkdir -p desktop/dist build/server/magpie-server
           cd desktop/src-tauri && cargo check
