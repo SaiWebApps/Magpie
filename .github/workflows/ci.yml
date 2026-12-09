@@ -22,12 +22,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Set up Node.js 22
+      - name: Set up Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: desktop/package-lock.json
+          node-version: "24"
 
       - name: Install ffmpeg (Linux)
         if: runner.os == 'Linux'
@@ -65,5 +63,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Check Tauri crate
-        working-directory: desktop/src-tauri
-        run: cargo check
+        run: |
+          mkdir -p desktop/dist build/server/magpie-server
+          cd desktop/src-tauri && cargo check
