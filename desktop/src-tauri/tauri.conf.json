@@ -48,7 +48,9 @@
     ],
     "category": "Music",
     "macOS": {
-      "signingIdentity": "Apple Development: Sairam Krishnan (35DKB6MH85)"
+      "signingIdentity": "Apple Development: Sairam Krishnan (35DKB6MH85)",
+      "entitlements": "Entitlements.plist",
+      "hardenedRuntime": true
     },
     "resources": {
       "../../build/server/magpie-server/": "server/magpie-server/"

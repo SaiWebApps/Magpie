@@ -23,7 +23,7 @@ OLD_AGENT   := $(HOME)/Library/LaunchAgents/com.magpie.stash-server.plist
 # app it opens, and the server could then not reach iBroadcast.
 OPEN_APP    := env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy -u NO_PROXY -u no_proxy open "$(APP)"
 
-.PHONY: install uninstall reinstall start stop restart status check deps app extension logs help \
+.PHONY: install uninstall reinstall start stop restart status check deps app dmg release extension logs help \
         ibroadcast-login ibroadcast-status ibroadcast-test-login test test-fast test-ui test-live test-one test-mac userscript quit-app
 
 help: ## Show available targets
@@ -47,6 +47,24 @@ app: deps ## Build Magpie.app with the server bundled inside it
 	@cd "$(CURDIR)/desktop" && npm install --no-audit --no-fund --silent && npx tauri build --bundles app
 	@mkdir -p "$(dir $(APP_STAMP))" && touch "$(APP_STAMP)"
 	@echo "Built: $(APP_BUILT)"
+
+dmg: deps ## Build a locally signed Magpie.app and Magpie.dmg with Hardened Runtime
+	@"$(VENV_PY)" -m pip install --quiet --disable-pip-version-check pyinstaller
+	@cd "$(CURDIR)" && "$(VENV)/bin/pyinstaller" --noconfirm --log-level WARN --onedir --name magpie-server \
+		--distpath build/server --workpath build/pyinstaller --specpath build \
+		--add-data "$(CURDIR)/magpie.user.js:." --add-data "$(CURDIR)/stash_form.js:." --collect-all beets --collect-all mediafile --collect-all confuse --collect-data certifi \
+		--hidden-import watchdog.observers.fsevents --hidden-import send2trash.mac magpie_server.py
+	@NOTARIZE=0 bash "$(CURDIR)/scripts/release_macos.sh"
+	@mkdir -p "$(dir $(APP_STAMP))" && touch "$(APP_STAMP)"
+
+release: deps extension ## Build a Developer ID signed + Apple notarized Magpie.dmg and browser extension zip (uses .env.release)
+	@"$(VENV_PY)" -m pip install --quiet --disable-pip-version-check pyinstaller
+	@cd "$(CURDIR)" && "$(VENV)/bin/pyinstaller" --noconfirm --log-level WARN --onedir --name magpie-server \
+		--distpath build/server --workpath build/pyinstaller --specpath build \
+		--add-data "$(CURDIR)/magpie.user.js:." --add-data "$(CURDIR)/stash_form.js:." --collect-all beets --collect-all mediafile --collect-all confuse --collect-data certifi \
+		--hidden-import watchdog.observers.fsevents --hidden-import send2trash.mac magpie_server.py
+	@NOTARIZE=1 bash "$(CURDIR)/scripts/release_macos.sh"
+	@mkdir -p "$(dir $(APP_STAMP))" && touch "$(APP_STAMP)"
 
 install: check app ## Install Magpie.app, make it run this checkout's server, and start it
 	@launchctl bootout gui/$$(id -u) "$(OLD_AGENT)" 2>/dev/null || true

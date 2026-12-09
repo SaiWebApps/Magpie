@@ -5,6 +5,8 @@ __pycache__/
 .claude/
 .env.test*
 !.env.test.example
+.env.release*
+!.env.release.example
 build/
 desktop/node_modules/
 desktop/dist/
