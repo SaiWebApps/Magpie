@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "Magpie — Stash from YouTube",
+  "version": "2.12.2",
+  "description": "One-click Stash buttons on YouTube that save songs and playlists straight to your Magpie library.",
+  "icons": {
+    "32": "icons/32x32.png",
+    "128": "icons/128x128.png"
+  },
+  "host_permissions": [
+    "http://127.0.0.1:7865/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://youtube.com/*"
+      ],
+      "js": [
+        "gm_bridge.js",
+        "stash_form.js",
+        "magpie.user.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

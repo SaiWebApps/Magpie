@@ -4,7 +4,7 @@ import {
   SelectValue, Separator, Switch, Tab, TabList, TabPanel, Tabs,
 } from "react-aria-components";
 import {
-  api, ApiError, inTauri, openInBrowser, pickFolder, reveal, SERVER, ServerStarting, setStartAtLogin, SOMETHING_WRONG,
+  api, ApiError, inTauri, openInBrowser, openYouTube, pickFolder, reveal, ServerStarting, setStartAtLogin, SOMETHING_WRONG,
   startAtLogin, type Folder, type IBroadcastState, type RulePart, type Settings,
 } from "./api";
 import { ConnectSheet, useConnect } from "./Connect";
@@ -256,6 +256,8 @@ function Choice<K extends string | number>({ label, value, options, onChange }: 
 
 // ---- General ----
 
+const CHROME_STORE_URL = "https://chromewebstore.google.com/search/Magpie";
+
 function General({ settings, login, onLogin, onRefresh }: {
   settings: Settings; login: boolean | null; onLogin: (on: boolean) => void; onRefresh: () => void;
 }) {
@@ -264,8 +266,11 @@ function General({ settings, login, onLogin, onRefresh }: {
     <>
       <Group>
         <SwitchRow label="Open at Login" on={!!login} disabled={login === null} onChange={onLogin} />
-        <Row label="Buttons on YouTube">
-          {settings.stash_buttons ? <span className="muted">Installed</span>
+        <Row label="YouTube in Magpie">
+          <Button className="btn" onPress={() => openYouTube()}>Browse YouTube</Button>
+        </Row>
+        <Row label="Browser Extension">
+          {settings.stash_buttons ? <span className="muted">Connected</span>
             : <Button className="btn" onPress={() => setSetup(true)}>Set Up…</Button>}
         </Row>
       </Group>
@@ -274,49 +279,36 @@ function General({ settings, login, onLogin, onRefresh }: {
   );
 }
 
-/** One step at a time. The last one waits until a YouTube page has talked to
- * Magpie, which is how Magpie knows the buttons are there. */
+/** Simple 1-click browser extension setup — no Tampermonkey required. */
 function SetUpSheet({ open, installed, onClose, onCheck }: {
   open: boolean; installed: boolean; onClose: () => void; onCheck: () => void;
 }) {
-  const [step, setStep] = useState(1);
-  useEffect(() => { if (open) setStep(1); }, [open]);
   useEffect(() => {
-    if (!open || step !== 3 || installed) return;
+    if (!open || installed) return;
     const timer = setInterval(onCheck, 2000);
     return () => clearInterval(timer);
-  }, [open, step, installed, onCheck]);
+  }, [open, installed, onCheck]);
 
-  const done = step === 3 && installed;
   return (
     <ModalOverlay isOpen={open} onOpenChange={(o) => !o && onClose()} isDismissable className="overlay">
       <Modal className="sheet setup-sheet">
-        <Dialog className="sheet-dialog" aria-label="Set up the buttons on YouTube">
-          {done ? (
+        <Dialog className="sheet-dialog" aria-label="Add Stash buttons to your browser">
+          {installed ? (
             <>
               <Heading slot="title"><span className="ic good">✓</span> Magpie's buttons are on YouTube</Heading>
               <div className="sheet-buttons"><Button className="btn primary" autoFocus onPress={onClose}>Done</Button></div>
             </>
           ) : (
             <>
-              <span className="step">Step {step} of 3</span>
-              {step === 1 && <>
-                <Heading slot="title">Get Tampermonkey for your browser</Heading>
-                <Button className="btn" onPress={() => openInBrowser("https://www.tampermonkey.net/")}>Get Tampermonkey</Button>
-              </>}
-              {step === 2 && <>
-                <Heading slot="title">Add Magpie's buttons to Tampermonkey</Heading>
-                <Button className="btn" onPress={() => openInBrowser(`${SERVER}/magpie.user.js`)}>Add Buttons</Button>
-              </>}
-              {step === 3 && <>
-                <Heading slot="title">Open any YouTube video</Heading>
-                <p className="muted"><span className="spin" aria-hidden /> Waiting for YouTube…</p>
-              </>}
+              <Heading slot="title">Add Stash buttons to your browser</Heading>
+              <p className="muted">Install the Magpie extension to see Stash buttons directly on YouTube, or browse YouTube inside Magpie with no setup.</p>
+              <div className="sheet-buttons" style={{ justifyContent: "flex-start", flexWrap: "wrap", marginTop: 12 }}>
+                <Button className="btn primary" onPress={() => openInBrowser(CHROME_STORE_URL)}>Add to Chrome / Brave / Edge</Button>
+                <Button className="btn" onPress={() => openYouTube()}>Browse YouTube in Magpie</Button>
+              </div>
+              <p className="muted" style={{ marginTop: 12 }}><span className="spin" aria-hidden /> Waiting for YouTube…</p>
               <div className="sheet-buttons">
-                {step === 1 ? <Button className="btn" onPress={onClose}>Cancel</Button>
-                  : <Button className="btn" onPress={() => setStep(step - 1)}>Back</Button>}
-                {step < 3 ? <Button className="btn primary" onPress={() => setStep(step + 1)}>Continue</Button>
-                  : <Button className="btn primary" onPress={() => openInBrowser("https://www.youtube.com/")}>Open YouTube</Button>}
+                <Button className="btn" onPress={onClose}>Close</Button>
               </div>
             </>
           )}

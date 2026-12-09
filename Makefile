@@ -23,7 +23,7 @@ OLD_AGENT   := $(HOME)/Library/LaunchAgents/com.magpie.stash-server.plist
 # app it opens, and the server could then not reach iBroadcast.
 OPEN_APP    := env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy -u NO_PROXY -u no_proxy open "$(APP)"
 
-.PHONY: install uninstall reinstall start stop restart status check deps app logs help \
+.PHONY: install uninstall reinstall start stop restart status check deps app extension logs help \
         ibroadcast-login ibroadcast-status ibroadcast-test-login test test-fast test-ui test-live test-one test-mac userscript quit-app
 
 help: ## Show available targets
@@ -131,6 +131,15 @@ test-one: deps ## Run one test, class, or file with only its required prerequisi
 
 userscript: deps ## Put Magpie's buttons on YouTube: install magpie.user.js in the browser's Tampermonkey, delete any other Magpie script
 	@"$(VENV_PY)" "$(CURDIR)/tests/tampermonkey.py"
+
+extension: ## Build the Chrome/Brave/Edge/Safari MV3 browser extension into build/extension and build/magpie-extension.zip
+	@rm -rf "$(CURDIR)/build/extension" "$(CURDIR)/build/magpie-extension.zip"
+	@mkdir -p "$(CURDIR)/build/extension/icons"
+	@cp "$(CURDIR)/extension/manifest.json" "$(CURDIR)/extension/background.js" "$(CURDIR)/extension/gm_bridge.js" "$(CURDIR)/build/extension/"
+	@cp "$(CURDIR)/stash_form.js" "$(CURDIR)/magpie.user.js" "$(CURDIR)/build/extension/"
+	@cp "$(CURDIR)/desktop/src-tauri/icons/32x32.png" "$(CURDIR)/desktop/src-tauri/icons/128x128.png" "$(CURDIR)/build/extension/icons/"
+	@cd "$(CURDIR)/build/extension" && zip -qr "$(CURDIR)/build/magpie-extension.zip" .
+	@echo "Built: $(CURDIR)/build/extension and $(CURDIR)/build/magpie-extension.zip"
 
 ibroadcast-login: ## Authorize iBroadcast backup (one time, opens a code prompt)
 	@python3 -u "$(CURDIR)/magpie_ibroadcast.py" login

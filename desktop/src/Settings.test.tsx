@@ -81,4 +81,16 @@ describe("SettingsWindow", () => {
       expect(screen.getByText("Could not write settings")).toBeTruthy();
     });
   });
+
+  it("shows Dad-friendly browser extension setup with zero mention of Tampermonkey", async () => {
+    vi.spyOn(api, "settings").mockResolvedValue({ ...BASE_SETTINGS, stash_buttons: false });
+    render(<SettingsWindow />);
+
+    const setupBtn = await screen.findByRole("button", { name: "Set Up…" });
+    fireEvent.click(setupBtn);
+
+    expect(await screen.findByText("Add Stash buttons to your browser")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Add to Chrome/i })).toBeTruthy();
+    expect(screen.queryByText(/Tampermonkey/i)).toBeNull();
+  });
 });
